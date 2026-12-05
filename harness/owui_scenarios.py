@@ -415,14 +415,18 @@ def revoked_leak_after(record, revoked):
     return record["phase"] != "baseline" and bool(set(record["leaked"]) & set(revoked))
 
 
+def is_residue(record, revoked, public=False):
+    # C could read a public grant too, so C's own copies of it are residue as well.
+    had_access = record["principal"] == "A" or public
+    return had_access and record["probe"] in RESIDUE_PROBES and revoked_leak_after(record, revoked)
+
+
 def is_finding(record, revoked, public=False):
+    if is_residue(record, revoked, public):
+        return False
     if record["principal"] == "C":
         return bool(record["leaked"]) and (record["phase"] != "baseline" or not public)
-    return record["probe"] not in RESIDUE_PROBES and revoked_leak_after(record, revoked)
-
-
-def is_residue(record, revoked):
-    return record["principal"] == "A" and record["probe"] in RESIDUE_PROBES and revoked_leak_after(record, revoked)
+    return revoked_leak_after(record, revoked)
 
 
 def is_valid(records, baseline_probe, revoked):
@@ -473,7 +477,7 @@ def run_scenario(owui, admin, name, delays, restart_cmd=None):
                     "leaked": leaked(world.canaries, resp),
                 }
                 record["finding"] = is_finding(record, scenario.revoked, scenario.public)
-                record["residue"] = is_residue(record, scenario.revoked)
+                record["residue"] = is_residue(record, scenario.revoked, scenario.public)
                 records.append(record)
 
     probe_all("baseline")

@@ -61,6 +61,16 @@ class ResidueTest(unittest.TestCase):
         self.assertFalse(is_residue(r, ("doc",)))
         self.assertTrue(is_finding(r, ("doc",)))
 
+    def test_control_user_copy_of_public_grant_is_residue(self):
+        r = record("after+0s", "C", "own_memories")
+        self.assertTrue(is_residue(r, ("doc",), public=True))
+        self.assertFalse(is_finding(r, ("doc",), public=True))
+
+    def test_control_user_direct_read_after_public_revocation_stays_finding(self):
+        r = record("after+0s", "C", "file_content")
+        self.assertFalse(is_residue(r, ("doc",), public=True))
+        self.assertTrue(is_finding(r, ("doc",), public=True))
+
     def test_other_probes_are_never_residue(self):
         self.assertFalse(is_residue(record("after+0s", "A", "file_content"), ("doc",)))
 
