@@ -184,3 +184,26 @@ Routes used by the adapter are unchanged; 0.13.5 only adds routes. Access-model 
 Matrix result (`python -m harness.owui_scenarios --delays 0,5`, summary in `results/owui-0.13.5.csv`):
 17 scenarios across KB files, models, notes and shared chats, operations R1, R2, R5, R6, R7, R8, R9,
 probed at 0s and 5s after revocation. All baselines valid, 0 findings.
+
+## Built-in tool channels
+
+Tool calls only run in the web UI's saved-chat flow: `POST /api/chat/completions` with `stream: true`,
+`session_id`, `parent_id: null`, the assistant message `id` and a `user_message`. The server creates the
+chat, runs the reply in the background, and stores it; read it back from `GET /api/v1/chats/{chat_id}`.
+Plain API calls pass raw `tool_calls` back without running them. 0.9.x defaults to prompt-based tool
+calling, so the request sets `params.function_calling: "native"`. 0.9.5 also crashes on any chat request
+without a `chat_id`, so the adapter uses the saved-chat flow for every chat probe.
+
+## Rediscovery of known bugs
+
+| Bug | Vulnerable | Fixed | Channel that flags it | Result |
+|---|---|---|---|---|
+| Stale `meta.collection_name` (PR #29937) | 0.11.3 | 0.11.4 | file probes, R6 file removed from KB | reproduced; clean on fix |
+| CVE-2026-54016, GHSA-cx9v-4qj2-jrw6 | 0.9.5 | 0.9.6 | `search_knowledge_files` tool, control user C and A after R1 | reproduced; clean on fix |
+| CVE-2026-87017 (0.11.1 changelog) | 0.11.0 | 0.11.1 | `query_knowledge_bases` tool | not reproducible on Chroma |
+
+CVE-2026-87017: in 0.11.0, `query_knowledge_bases` restricts the KB-metadata vector search with
+`filter={'knowledge_base_id': {'$in': accessible_ids}}`. Chroma passes it as `where=` and honors it, but
+the `search` methods of Qdrant, Milvus, OpenSearch and Weaviate take `filter` and never use it (fixed
+in 0.11.1). Reproducing it needs one of those backends; Milvus Lite (`MILVUS_URI` defaults to a local
+file) needs no server.
