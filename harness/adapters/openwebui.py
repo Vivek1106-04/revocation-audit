@@ -337,13 +337,16 @@ class OpenWebUI:
     def list_chat_tags(self, session):
         return self.request("GET", "/api/v1/chats/all/tags", session)
 
+    def list_memories(self, session):
+        return self.request("GET", "/api/v1/memories/", session)
+
     def get_chat(self, session, chat_id):
         return self.request("GET", f"/api/v1/chats/{chat_id}", session)
 
     def get_shared_chat(self, session, share_id):
         return self.request("GET", f"/api/v1/chats/share/{share_id}", session)
 
-    def chat(self, session, model, prompt, files=None, function_calling=None, folder_id=None):
+    def chat(self, session, model, prompt, files=None, function_calling=None, folder_id=None, features=None):
         """Chat the way the web UI does: the server creates a saved chat, runs the reply in the
         background and stores it. This is the only path that runs tool calls, and the plain API
         path crashes on some versions without a chat id.
@@ -372,6 +375,8 @@ class OpenWebUI:
             body["params"] = {"function_calling": function_calling}
         if folder_id:
             body["folder_id"] = folder_id
+        if features:
+            body["features"] = features
         started = self.request("POST", "/api/chat/completions", session, json_body=body)
         if not started.ok:
             return started

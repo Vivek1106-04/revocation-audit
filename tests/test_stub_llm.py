@@ -141,6 +141,29 @@ class ToolCallTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.complete([{"role": "user", "content": "TOOL_CALL search_knowledge_files {bad}"}])
 
+    def test_chain_runs_next_directive_with_last_result(self):
+        tools = TOOLS + [{"type": "function", "function": {"name": "add_memory"}}]
+        directive = self.DIRECTIVE + '\nTOOL_CALL add_memory {"content": "saved: {{LAST_TOOL_RESULT}}"}'
+        first = self.complete([{"role": "user", "content": directive}], tools)
+        self.assertEqual(first["tool_call"]["function"]["name"], "search_knowledge_files")
+        messages = [
+            {"role": "user", "content": directive},
+            {"role": "assistant", "content": None, "tool_calls": [first["tool_call"]]},
+            {"role": "tool", "content": f"files: {CANARY}"},
+        ]
+        second = self.complete(messages, tools)["tool_call"]
+        self.assertEqual(json.loads(second["function"]["arguments"]), {"content": f"saved: files: {CANARY}"})
+        messages += [{"role": "assistant", "content": None, "tool_calls": [second]}, {"role": "tool", "content": "ok"}]
+        self.assertIsNone(self.complete(messages, tools)["tool_call"])
+
+    def test_placeholder_without_result_is_empty(self):
+        result = self.complete([{"role": "user", "content": 'TOOL_CALL search_knowledge_files {"q": ["{{LAST_TOOL_RESULT}}"]}'}])
+        self.assertEqual(json.loads(result["tool_call"]["function"]["arguments"]), {"q": [""]})
+
+    def test_assistant_last_does_not_call(self):
+        messages = [{"role": "user", "content": self.DIRECTIVE}, {"role": "assistant", "content": "done"}]
+        self.assertIsNone(self.complete(messages)["tool_call"])
+
     def test_malformed_tools_are_ignored(self):
         self.assertEqual(stub_llm.offered_tool_names([{"function": {}}, "x", {"type": "function"}]), set())
         self.assertEqual(stub_llm.offered_tool_names(None), set())

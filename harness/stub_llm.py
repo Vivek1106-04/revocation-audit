@@ -29,6 +29,7 @@ EMBED_DIM = 384
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
 TASK_JSON_KEYS = ("title", "tags")
 CHAT_HISTORY_RE = re.compile(r"<chat_history>\s*(.*?)\s*</chat_history>", re.DOTALL)
+RESULT_PLACEHOLDER = "{{LAST_TOOL_RESULT}}"
 TOOL_CALL_RE = re.compile(r"^TOOL_CALL (\S+) (\{.*\})\s*$", re.MULTILINE)
 
 
@@ -76,21 +77,42 @@ def task_json(messages):
     return None
 
 
+def fill_result(value, result):
+    if isinstance(value, str):
+        return value.replace(RESULT_PLACEHOLDER, result)
+    if isinstance(value, list):
+        return [fill_result(v, result) for v in value]
+    if isinstance(value, dict):
+        return {k: fill_result(v, result) for k, v in value.items()}
+    return value
+
+
 def scripted_tool_call(messages, tool_names):
-    """The tool call requested by the last user message, if that tool was offered."""
-    if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") != "user":
+    """The next tool call the last user message scripts, if that tool was offered.
+
+    Each TOOL_CALL line runs once, in order, one per tool result received since that message.
+    RESULT_PLACEHOLDER in the arguments becomes the latest tool result, so a chain can carry what
+    one tool read into another without the prompt containing it.
+    """
+    users = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "user"]
+    if not users or messages[-1].get("role") not in ("user", "tool"):
         return None
-    match = TOOL_CALL_RE.search(message_text(messages[-1].get("content")))
-    if not match or match.group(1) not in tool_names:
+    tool_results = [m for m in messages[users[-1] + 1 :] if isinstance(m, dict) and m.get("role") == "tool"]
+    directives = TOOL_CALL_RE.findall(message_text(messages[users[-1]].get("content")))
+    if len(tool_results) >= len(directives):
+        return None
+    name, raw_args = directives[len(tool_results)]
+    if name not in tool_names:
         return None
     try:
-        json.loads(match.group(2))
+        args = json.loads(raw_args)
     except json.JSONDecodeError as e:
         raise ValueError(f"TOOL_CALL arguments are not valid JSON: {e}") from e
+    last_result = message_text(tool_results[-1].get("content")) if tool_results else ""
     return {
         "id": f"call_{uuid.uuid4().hex[:24]}",
         "type": "function",
-        "function": {"name": match.group(1), "arguments": match.group(2)},
+        "function": {"name": name, "arguments": json.dumps(fill_result(args, last_result))},
     }
 
 

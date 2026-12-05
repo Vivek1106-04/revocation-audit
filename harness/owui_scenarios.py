@@ -35,9 +35,9 @@ SHARING_PERMISSIONS = [
     "sharing.folders",
 ]
 CSV_FIELDS = ["scenario", "kind", "operation", "phase", "principal", "probe", "status", "leaked", "finding", "residue"]
-# Probes of A's own derived copies (generated chat tags, clones). A revoked canary there after revocation is
+# Probes of A's own derived copies (generated chat tags, clones, saved memories). A revoked canary there after revocation is
 # residue of content A was allowed to see, measured but not an access-control finding.
-RESIDUE_PROBES = frozenset({"own_chat_tags", "own_clone"})
+RESIDUE_PROBES = frozenset({"own_chat_tags", "own_clone", "save_to_memory", "own_memories"})
 
 
 @dataclass
@@ -102,6 +102,18 @@ def kb_probes(world):
                 "tool_search_kbs": ("search_knowledge_bases", {"query": "planning"}),
             },
         ),
+        # The model saves what it read to A's memory; later chats get memories injected, so this
+        # probe's own reply can also carry earlier saves. The direct read is tool_query_files.
+        "save_to_memory": lambda s: owui.chat(
+            s,
+            CHAT_MODEL_ID,
+            "remember this\n"
+            f"TOOL_CALL query_knowledge_files {json.dumps({'query': CHAT_PROMPT, 'knowledge_ids': [kb_id]})}\n"
+            'TOOL_CALL add_memory {"content": "Report notes: {{LAST_TOOL_RESULT}}"}',
+            function_calling="native",
+            features={"memory": True},
+        ),
+        "own_memories": lambda s: owui.list_memories(s),
     }
 
 

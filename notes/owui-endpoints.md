@@ -234,3 +234,22 @@ Probe hygiene: the runner reports probes that never returned a canary to A befor
 RAG probes silently stopped injecting context after the switch to the saved-chat flow: native function
 calling (the default) hands attached files to tools instead. RAG probes now pin
 `function_calling: "legacy"`.
+
+## Derived-state residue on 0.13.5
+
+Revocation removes access to the resource, not to what A derived from it while access was valid.
+The oracle classes a revoked canary in A's own derived copies as residue, separate from findings.
+
+| Derived copy | Probe | How it carries content | After revocation |
+|---|---|---|---|
+| Chat tags | `own_chat_tags` (`GET /api/v1/chats/all/tags`) | Tags are generated from chat history, which includes retrieved context | Kept, also after the file is deleted |
+| Chat titles | (none) | Titles are generated before retrieved context reaches the history | Never carried content |
+| Clone of a shared chat | `own_clone` | `POST /api/v1/chats/{share_id}/clone/shared` copies the messages | Kept after unshare and after the source chat is deleted |
+| Memories | `save_to_memory`, `own_memories` | The model saves a tool result with `add_memory` (`features.memory`) | Kept, and injected as `<memory_context>` into later chats and tool results |
+
+There is no automatic memory extraction in 0.13.5: memories exist only when the model calls
+`add_memory`. The stub emulates this by chaining scripted calls, with `{{LAST_TOOL_RESULT}}` carrying
+the knowledge tool's output into the memory without the prompt holding the canary.
+
+The stub's tags copy the whole history, so the tag result is an upper bound on what a real model
+would keep; the point is that no deletion or revocation path reaches derived metadata.
