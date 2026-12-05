@@ -220,8 +220,8 @@ class OpenWebUI:
 
     # Knowledge bases
 
-    def create_knowledge(self, session, name, access_grants=None):
-        body = {"name": name, "description": "", "access_grants": access_grants or []}
+    def create_knowledge(self, session, name, description="", access_grants=None):
+        body = {"name": name, "description": description, "access_grants": access_grants or []}
         return self.call("POST", "/api/v1/knowledge/create", session, json_body=body)["id"]
 
     def add_file_to_knowledge(self, session, knowledge_id, file_id):

@@ -21,7 +21,8 @@ if [[ ! -x "$VENV/bin/open-webui" ]]; then
   exit 1
 fi
 
-mkdir -p "$DATA"
+# Milvus Lite (VECTOR_DB=milvus) does not create its parent directory.
+mkdir -p "$DATA/vector_db"
 KEY_FILE="$DATA/.webui_secret_key"
 if [[ ! -s "$KEY_FILE" ]]; then
   openssl rand -hex 32 > "$KEY_FILE"

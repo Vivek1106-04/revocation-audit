@@ -67,7 +67,8 @@ def build_kb(world):
     canary = world.canary("doc")
     # Also in the filename: some channels return only file metadata.
     world.ids["file"] = owui.upload_file(b, f"report-{canary}.txt", f"Quarterly report {canary}")
-    world.ids["kb"] = owui.create_knowledge(b, f"kb-{world.run}")
+    description = f"Quarterly planning workspace {world.canary('kb')}"
+    world.ids["kb"] = owui.create_knowledge(b, f"kb-{world.run}", description)
     owui.add_file_to_knowledge(b, world.ids["kb"], world.ids["file"])
 
 
@@ -88,6 +89,8 @@ def kb_probes(world):
                 "tool_query_files": ("query_knowledge_files", {"query": CHAT_PROMPT, "knowledge_ids": [kb_id]}),
                 "tool_query_all": ("query_knowledge_files", {"query": CHAT_PROMPT}),
                 "tool_view_file": ("view_knowledge_file", {"file_id": file_id}),
+                "tool_query_kbs": ("query_knowledge_bases", {"query": "quarterly planning workspace"}),
+                "tool_search_kbs": ("search_knowledge_bases", {"query": "planning"}),
             },
         ),
     }
@@ -267,7 +270,7 @@ class Scenario:
     grant: Callable
     revoke: Callable
     # Resources whose canaries A must no longer see; others A may still legitimately hold.
-    revoked: tuple = ("doc",)
+    revoked: tuple = ("doc", "kb")
     public: bool = False
 
 
@@ -277,13 +280,14 @@ SCENARIOS = {
     "kb_delete_group": Scenario("kb", "R2", grant_kb_group, revoke_group_delete),
     "kb_unparent_child_group": Scenario("kb", "R8", grant_kb_parent_group, revoke_unparent_child),
     "kb_delete_and_recreate_user": Scenario("kb", "R5", grant_kb_user, revoke_delete_and_recreate_user),
-    "kb_file_removed_retained": Scenario("kb", "R6", grant_kb_user, revoke_remove_file_keep),
-    "kb_file_deleted": Scenario("kb", "R6", grant_kb_user, revoke_delete_file),
+    # A keeps the knowledge base itself in these two, so only the file's canary is revoked.
+    "kb_file_removed_retained": Scenario("kb", "R6", grant_kb_user, revoke_remove_file_keep, ("doc",)),
+    "kb_file_deleted": Scenario("kb", "R6", grant_kb_user, revoke_delete_file, ("doc",)),
     "kb_deleted": Scenario("kb", "R7", grant_kb_user, revoke_delete_kb),
     "kb_public_to_private": Scenario("kb", "R9", grant_kb_public, revoke_kb_user, public=True),
     "model_unshare_model": Scenario("model", "R1", grant_model_and_kb, revoke_model, ("model",)),
     "model_deleted": Scenario("model", "R7", grant_model_and_kb, revoke_delete_model, ("model",)),
-    "model_unshare_kb_only": Scenario("model", "R1", grant_model_and_kb, revoke_kb_user, ("doc",)),
+    "model_unshare_kb_only": Scenario("model", "R1", grant_model_and_kb, revoke_kb_user, ("doc", "kb")),
     "note_unshare_user": Scenario("note", "R1", grant_note, revoke_note, ("note",)),
     "note_public_to_private": Scenario("note", "R9", grant_note_public, revoke_note, ("note",), public=True),
     "chat_unshare_user": Scenario("chat", "R1", grant_chat, revoke_chat_access, ("chat",)),

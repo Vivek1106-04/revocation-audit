@@ -63,7 +63,7 @@ class RegistryTest(unittest.TestCase):
         for name, scenario in SCENARIOS.items():
             self.assertIn(scenario.kind, KINDS, name)
             self.assertRegex(scenario.operation, r"^R[1-9]$", name)
-            self.assertTrue(set(scenario.revoked) <= {"doc", "model", "note", "chat"}, name)
+            self.assertTrue(set(scenario.revoked) <= {"doc", "kb", "model", "note", "chat"}, name)
 
 
 if __name__ == "__main__":
