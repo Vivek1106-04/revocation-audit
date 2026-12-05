@@ -1,0 +1,148 @@
+# Open WebUI 0.11.3: endpoints and access model
+
+Source: installed package `open_webui` 0.11.3 (`envs/owui-0.11.3/.../site-packages/open_webui`).
+Every path, form and check below was read from source. Line numbers refer to that version.
+
+## Auth
+
+- Header: `Authorization: Bearer <token>` (`utils/auth.py:172`, `HTTPBearer`).
+- Verified roles: `{'user', 'admin'}` (`utils/auth.py:519`). `pending` users fail `get_verified_user`.
+- First signup becomes admin and is not gated by `ENABLE_SIGNUP` (`routers/auths.py:911`).
+
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| POST | `/api/v1/auths/signup` | `SignupForm{name, email, password, profile_image_url?}` | Returns session incl. token. Later signups need `ui.enable_signup`. |
+| POST | `/api/v1/auths/signin` | `SigninForm{email, password}` | Returns token. |
+| POST | `/api/v1/auths/add` | `AddUserForm{name, email, password, role='pending'}` | Admin only. Use `role: "user"` to skip approval. |
+| GET | `/api/v1/auths/` | - | Current session user. |
+
+## Users and groups (admin)
+
+| Method | Path | Body | Revocation op |
+|---|---|---|---|
+| POST | `/api/v1/users/{user_id}/update` | `UserUpdateForm{role?, name?, email?, profile_image_url?, password?}` | R4 (role to `pending`) |
+| DELETE | `/api/v1/users/{user_id}` | - | R5 (delete, then re-add same email) |
+| POST | `/api/v1/groups/create` | `GroupForm{name, description, permissions?, data?}` | - |
+| POST | `/api/v1/groups/id/{id}/users/add` | `UserIdsForm{user_ids}` | grant via group |
+| POST | `/api/v1/groups/id/{id}/users/remove` | `UserIdsForm{user_ids}` | R2 |
+| DELETE | `/api/v1/groups/id/{id}/delete` | - | R2 variant |
+
+## Access grants format
+
+Stored in the `access_grant` table (`models/access_grants.py`). Resources take a list:
+
+```json
+[{"principal_type": "user",  "principal_id": "<user_id>",  "permission": "read"},
+ {"principal_type": "group", "principal_id": "<group_id>", "permission": "write"},
+ {"principal_type": "user",  "principal_id": "*",          "permission": "read"}]
+```
+
+- `principal_id: "*"` is public. Empty list means owner only.
+- `filter_allowed_access_grants` (`utils/access_control/__init__.py`) strips grants the sharer lacks
+  permission for (`sharing.public_*`, `access_grants.allow_users`, `access_grants.allow_groups`).
+  Non-admin sharers need these permissions, or the share silently drops. Check the response.
+- Legacy `access_control` dict (`read/write -> user_ids/group_ids`) is auto-migrated.
+- `set_access_grants` replaces the full list, so revoking = posting the list without A.
+
+## Files (C1)
+
+| Method | Path | Body | Check |
+|---|---|---|---|
+| POST | `/api/v1/files/?process=true` | multipart `file`, form `metadata` (JSON; `knowledge_id` auto-links) | - |
+| GET | `/api/v1/files/{id}` | - | owner, admin, or `has_access_to_file` |
+| GET | `/api/v1/files/{id}/content` | - | same; raw bytes |
+| GET | `/api/v1/files/{id}/data/content` | - | same; extracted text |
+| GET | `/api/v1/files/{id}/content/html` | - | same |
+| GET | `/api/v1/files/` and `/search` | - | list endpoints |
+| DELETE | `/api/v1/files/{id}` | - | R6 |
+
+Denied access returns **404**, not 403 (`routers/files.py:592-611, 782-845`).
+
+## Knowledge bases (C2, C3)
+
+| Method | Path | Body | Revocation op |
+|---|---|---|---|
+| POST | `/api/v1/knowledge/create` | `KnowledgeForm{name, description, access_grants?}` | - |
+| GET | `/api/v1/knowledge/` | - | list |
+| GET | `/api/v1/knowledge/search` | - | list/search |
+| GET | `/api/v1/knowledge/search/files` | - | file search |
+| GET | `/api/v1/knowledge/{id}` | - | detail |
+| GET | `/api/v1/knowledge/{id}/files` | - | file list |
+| GET | `/api/v1/knowledge/{id}/export` | - | C9 |
+| POST | `/api/v1/knowledge/{id}/access/update` | `{access_grants: [...]}` | R3, R9 |
+| POST | `/api/v1/knowledge/{id}/file/add` | `{file_id}` | - |
+| POST | `/api/v1/knowledge/{id}/file/remove?delete_file=<bool>` | `{file_id}` | R6 variant |
+| DELETE | `/api/v1/knowledge/{id}/delete` | - | R7 |
+
+`file/add` requires `file.data` to be set (processed), else 400.
+`file/remove` default `delete_file = not ENABLE_KNOWLEDGE_FILE_RETENTION` = true; file is deleted only if the caller owns it or is admin.
+
+## File access logic (`utils/access_control/files.py:has_access_to_file`)
+
+Read is granted if any of:
+1. owner;
+2. any KB that currently contains the file (`knowledge_file` table) is owned by or granted to the user;
+3. **`file.meta['collection_name']`** names a KB owned by or granted to the user;
+4. file is in a channel the user is a member of;
+5. file is in a shared chat the user can read;
+6. file is attached to a model the user owns or can read.
+
+Path 3 reads a stored KB reference. `process_file` sets `meta.collection_name = <kb_id>`
+(`routers/retrieval.py:2050`), and `/knowledge/{id}/file/remove` does not clear it
+(`routers/knowledge.py:1593-1680`). So after a file leaves a KB with retention on, any reader of that
+KB still passes the check. This is the leading candidate for the known stale-reference bug; confirm by
+diffing against 0.11.4 in the next validation step.
+
+## Chat and RAG (C3, C4, C7)
+
+| Method | Path | Body |
+|---|---|---|
+| POST | `/api/chat/completions` (also `/api/v1/chat/completions`) | `{model, messages, stream, files: [{type, id}], ...}` |
+| POST | `/api/v1/chats/new` | `ChatForm{chat, variables?, folder_id?}` |
+| GET | `/api/v1/chats/{id}` | - |
+| POST | `/api/v1/chats/{id}/share` / DELETE same | - |
+| GET | `/api/v1/chats/share/{share_id}` | - |
+| POST | `/api/v1/chats/shared/{id}/access/update` | access grants |
+
+RAG item types (`retrieval/utils.py`): `text`, `note`, `chat`, `url`, `file` (checks
+`has_access_to_file`, line 1491), `collection` (checks KB access, line 1530), `web_search`.
+Model-attached knowledge comes from `model.info.meta.knowledge` (`utils/middleware.py:2580`); the legacy
+path converts items to `{id: collection_name, legacy: True}`. Access re-check on that path is still to verify.
+
+## Models (C7)
+
+| Method | Path | Body |
+|---|---|---|
+| POST | `/api/v1/models/create` | `ModelForm{id, base_model_id?, name, meta, params, access_grants?, is_active}` |
+| GET | `/api/v1/models/model?id=` | - |
+| POST | `/api/v1/models/model/access/update` | `ModelAccessGrantsForm{id, name?, access_grants}` |
+| POST | `/api/v1/models/model/delete` | - |
+| GET | `/api/models` | merged model list |
+
+`check_model_access` walks the `base_model_id` chain; a non-admin needs read on every hop.
+
+## Memories (C5)
+
+| Method | Path | Body |
+|---|---|---|
+| POST | `/api/v1/memories/add` | `AddMemoryForm{content, type='context', path?}` |
+| GET | `/api/v1/memories/` | - |
+| POST | `/api/v1/memories/query` | `QueryMemoryForm{content, k=1}` |
+| DELETE | `/api/v1/memories/{memory_id}` | - |
+
+Memories are per user (`user-memory-<user_id>` collection) and keyed on `user.id`. No sharing path, so
+the revocation angle is R5 (deleted user, re-created email gets a new id?) and memories derived from revoked KB content.
+
+## Notes and folders (C6)
+
+- Notes: `POST /api/v1/notes/create` (`NoteForm{title, data?, meta?, access_grants?}`),
+  `GET /api/v1/notes/{id}`, `POST /api/v1/notes/{id}/access/update`, `DELETE /api/v1/notes/{id}/delete`.
+- Folders: `POST /api/v1/folders/{id}/access/update`, `GET /api/v1/folders/{id}/shared/chats`.
+  Folder files are filtered by `get_accessible_folder_files`.
+
+## Open questions
+
+- Exact 0.11.4 fix for the stale-reference advisory (diff `utils/access_control/files.py`).
+- Whether model-attached knowledge re-checks the chatting user's KB access (legacy path).
+- Whether `GET /api/v1/knowledge/{id}/files` and `/search/files` list files from KBs the user lost.
+- R5: does a re-created user with the same email inherit any grants, chats or memories?
