@@ -96,6 +96,24 @@ class OpenWebUI:
             raise OpenWebUIError(method, path, resp.status, resp.body)
         return resp.json()
 
+    def version(self):
+        return self.call("GET", "/api/version")["version"]
+
+    def ensure_admin(self, email, password):
+        """Sign up the first admin on a fresh instance, or sign in if one exists."""
+        try:
+            return self.signup("admin", email, password)
+        except OpenWebUIError as e:
+            if e.status != 403:
+                raise
+            return self.signin(email, password)
+
+    def prepare_instance(self, admin, model_id):
+        """Let users create knowledge bases and let everyone chat with model_id."""
+        self.enable_default_permission(admin, "workspace", "knowledge")
+        if self.request("GET", f"/api/v1/models/model?id={model_id}", admin).status != 200:
+            self.register_model(admin, model_id, [PUBLIC_READ])
+
     # Users and auth
 
     def signup(self, name, email, password):

@@ -87,16 +87,8 @@ class LiveOpenWebUITest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.owui = OpenWebUI(BASE_URL)
-        try:
-            cls.admin = cls.owui.signup("admin", ADMIN_EMAIL, ADMIN_PASSWORD)
-        except OpenWebUIError as e:
-            if e.status != 403:
-                raise
-            cls.admin = cls.owui.signin(ADMIN_EMAIL, ADMIN_PASSWORD)
-        cls.owui.enable_default_permission(cls.admin, "workspace", "knowledge")
-        existing = cls.owui.request("GET", f"/api/v1/models/model?id={MODEL_ID}", cls.admin)
-        if existing.status != 200:
-            cls.owui.register_model(cls.admin, MODEL_ID, [PUBLIC_READ])
+        cls.admin = cls.owui.ensure_admin(ADMIN_EMAIL, ADMIN_PASSWORD)
+        cls.owui.prepare_instance(cls.admin, MODEL_ID)
 
     def setUp(self):
         run = uuid.uuid4().hex[:8]
