@@ -332,6 +332,39 @@ class OpenWebUI:
         }
         return self.request("POST", "/api/chat/completions", session, json_body=body)
 
+    def chat_with_tools(self, session, model, prompt, files=None):
+        """Chat through the web UI's saved-chat flow, which is the only path that runs tool calls.
+
+        The server creates the chat, runs the reply in the background and stores it. Returns a
+        Response whose body is the stored assistant message, or the error response.
+        """
+        user_id, assistant_id = str(uuid.uuid4()), str(uuid.uuid4())
+        user_message = {"id": user_id, "role": "user", "content": prompt, "parentId": None, "childrenIds": [assistant_id]}
+        body = {
+            "model": model,
+            "stream": True,
+            "session_id": f"harness-{uuid.uuid4().hex[:8]}",
+            "parent_id": None,
+            "id": assistant_id,
+            "user_message": user_message,
+            "messages": [{"role": "user", "content": prompt}],
+            "files": files or [],
+        }
+        started = self.request("POST", "/api/chat/completions", session, json_body=body)
+        if not started.ok:
+            return started
+        chat_id = started.json()["chat_id"]
+        deadline = time.monotonic() + PROCESS_TIMEOUT
+        while time.monotonic() < deadline:
+            resp = self.request("GET", f"/api/v1/chats/{chat_id}", session)
+            if not resp.ok:
+                return resp
+            message = resp.json()["chat"]["history"]["messages"].get(assistant_id) or {}
+            if message.get("done"):
+                return Response(resp.status, json.dumps(message))
+            time.sleep(PROCESS_POLL_INTERVAL)
+        raise TimeoutError(f"chat {chat_id} reply not done within {PROCESS_TIMEOUT}s")
+
 
 def check_grants(where, requested, applied):
     """The server silently strips grants the caller may not give; fail loudly instead."""

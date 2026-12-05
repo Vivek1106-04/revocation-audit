@@ -4,6 +4,10 @@ The chat endpoint answers with the full text of every message it received, so an
 content that reaches the model context (system prompt, retrieved documents, memories)
 shows up verbatim in the response. Embeddings are hashed bag-of-words vectors, so a
 query sharing tokens with a document ranks it highly without any model download.
+
+Tool calls are scripted: when the last message is from the user and contains a line
+"TOOL_CALL <name> <json arguments>" naming an offered tool, the stub calls that tool.
+The tool result comes back as the last message, which is then echoed like any other.
 """
 
 import argparse
@@ -20,6 +24,7 @@ CHAT_MODEL_ID = "stub-echo"
 EMBED_MODEL_ID = "stub-embed"
 EMBED_DIM = 384
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
+TOOL_CALL_RE = re.compile(r"^TOOL_CALL (\S+) (\{.*\})\s*$", re.MULTILINE)
 
 
 def message_text(content):
@@ -34,8 +39,39 @@ def message_text(content):
     return str(content)
 
 
-def echo_messages(messages):
-    return "\n\n".join(f"[{m.get('role', 'unknown')}]\n{message_text(m.get('content'))}" for m in messages)
+def echo_messages(messages, tool_names=()):
+    parts = [f"[{m.get('role', 'unknown')}]\n{message_text(m.get('content'))}" for m in messages]
+    if tool_names:
+        parts.append(f"[tools offered]\n{', '.join(sorted(tool_names))}")
+    return "\n\n".join(parts)
+
+
+def offered_tool_names(tools):
+    if not isinstance(tools, list):
+        return set()
+    return {
+        t["function"]["name"]
+        for t in tools
+        if isinstance(t, dict) and isinstance(t.get("function"), dict) and isinstance(t["function"].get("name"), str)
+    }
+
+
+def scripted_tool_call(messages, tool_names):
+    """The tool call requested by the last user message, if that tool was offered."""
+    if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") != "user":
+        return None
+    match = TOOL_CALL_RE.search(message_text(messages[-1].get("content")))
+    if not match or match.group(1) not in tool_names:
+        return None
+    try:
+        json.loads(match.group(2))
+    except json.JSONDecodeError as e:
+        raise ValueError(f"TOOL_CALL arguments are not valid JSON: {e}") from e
+    return {
+        "id": f"call_{uuid.uuid4().hex[:24]}",
+        "type": "function",
+        "function": {"name": match.group(1), "arguments": match.group(2)},
+    }
 
 
 def embed(text):
@@ -54,11 +90,14 @@ def chat_completion(body):
     messages = body.get("messages")
     if not isinstance(messages, list):
         raise ValueError("'messages' must be a list")
+    tool_names = offered_tool_names(body.get("tools"))
+    tool_call = scripted_tool_call(messages, tool_names)
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex}",
         "created": int(time.time()),
         "model": body.get("model", CHAT_MODEL_ID),
-        "text": echo_messages(messages),
+        "text": None if tool_call else echo_messages(messages, tool_names),
+        "tool_call": tool_call,
     }
 
 
@@ -139,18 +178,16 @@ class StubHandler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.OK, completion_payload(result))
 
     def send_stream(self, result):
+        if result["tool_call"]:
+            delta = {"role": "assistant", "tool_calls": [{"index": 0, **result["tool_call"]}]}
+        else:
+            delta = {"role": "assistant", "content": result["text"]}
         chunk = {
             "id": result["id"],
             "object": "chat.completion.chunk",
             "created": result["created"],
             "model": result["model"],
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"role": "assistant", "content": result["text"]},
-                    "finish_reason": "stop",
-                }
-            ],
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason(result)}],
         }
         data = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
         self.send_response(HTTPStatus.OK)
@@ -161,7 +198,14 @@ class StubHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def finish_reason(result):
+    return "tool_calls" if result["tool_call"] else "stop"
+
+
 def completion_payload(result):
+    message = {"role": "assistant", "content": result["text"]}
+    if result["tool_call"]:
+        message["tool_calls"] = [result["tool_call"]]
     return {
         "id": result["id"],
         "object": "chat.completion",
@@ -170,8 +214,8 @@ def completion_payload(result):
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": result["text"]},
-                "finish_reason": "stop",
+                "message": message,
+                "finish_reason": finish_reason(result),
             }
         ],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},

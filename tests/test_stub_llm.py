@@ -7,6 +7,8 @@ import urllib.request
 from harness import stub_llm
 
 CANARY = "CANARY-test-doc-0123456789abcdef"
+TOOLS = [{"type": "function", "function": {"name": "search_knowledge_files", "parameters": {}}}]
+DIRECTIVE = 'please\nTOOL_CALL search_knowledge_files {"knowledge_id": "kb1"}'
 
 
 class StubLLMTest(unittest.TestCase):
@@ -87,6 +89,61 @@ class StubLLMTest(unittest.TestCase):
     def test_embeddings_reject_bad_input(self):
         self.assert_http_error(400, "/embeddings", {"input": [1, 2]})
         self.assert_http_error(400, "/embeddings", {})
+
+    def test_stream_carries_tool_call(self):
+        body = {"stream": True, "tools": TOOLS, "messages": [{"role": "user", "content": DIRECTIVE}]}
+        _, _, text = self.request("/chat/completions", body)
+        chunk = json.loads(text.split("\n\n")[0][len("data: "):])
+        choice = chunk["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["delta"]["tool_calls"][0]["index"], 0)
+        self.assertEqual(choice["delta"]["tool_calls"][0]["function"]["name"], "search_knowledge_files")
+
+
+class ToolCallTest(unittest.TestCase):
+    TOOLS = TOOLS
+    DIRECTIVE = DIRECTIVE
+
+    def complete(self, messages, tools=TOOLS):
+        return stub_llm.chat_completion({"messages": messages, "tools": tools})
+
+    def test_offered_tool_is_called(self):
+        result = self.complete([{"role": "user", "content": self.DIRECTIVE}])
+        self.assertIsNone(result["text"])
+        self.assertEqual(result["tool_call"]["function"]["name"], "search_knowledge_files")
+        self.assertEqual(json.loads(result["tool_call"]["function"]["arguments"]), {"knowledge_id": "kb1"})
+        payload = stub_llm.completion_payload(result)
+        self.assertEqual(payload["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(payload["choices"][0]["message"]["tool_calls"], [result["tool_call"]])
+
+    def test_tool_not_offered_echoes_and_lists_tools(self):
+        result = self.complete([{"role": "user", "content": self.DIRECTIVE}], tools=[])
+        self.assertIsNone(result["tool_call"])
+        self.assertIn("TOOL_CALL search_knowledge_files", result["text"])
+        self.assertNotIn("[tools offered]", result["text"])
+
+    def test_tool_result_is_echoed_not_called_again(self):
+        messages = [
+            {"role": "user", "content": self.DIRECTIVE},
+            {"role": "assistant", "content": None, "tool_calls": []},
+            {"role": "tool", "content": f"files: {CANARY}"},
+        ]
+        result = self.complete(messages)
+        self.assertIsNone(result["tool_call"])
+        self.assertIn(f"[tool]\nfiles: {CANARY}", result["text"])
+        self.assertIn("[tools offered]\nsearch_knowledge_files", result["text"])
+
+    def test_directive_must_be_on_its_own_line(self):
+        result = self.complete([{"role": "user", "content": 'x TOOL_CALL search_knowledge_files {"a": 1}'}])
+        self.assertIsNone(result["tool_call"])
+
+    def test_invalid_arguments_are_rejected(self):
+        with self.assertRaises(ValueError):
+            self.complete([{"role": "user", "content": "TOOL_CALL search_knowledge_files {bad}"}])
+
+    def test_malformed_tools_are_ignored(self):
+        self.assertEqual(stub_llm.offered_tool_names([{"function": {}}, "x", {"type": "function"}]), set())
+        self.assertEqual(stub_llm.offered_tool_names(None), set())
 
 
 class EmbedTest(unittest.TestCase):
