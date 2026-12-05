@@ -253,3 +253,8 @@ the knowledge tool's output into the memory without the prompt holding the canar
 
 The stub's tags copy the whole history, so the tag result is an upper bound on what a real model
 would keep; the point is that no deletion or revocation path reaches derived metadata.
+
+Timing and restart: the full 0.13.5 matrix probed at 0, 5 and 60 seconds after revocation and again
+after a server restart (`--restart-cmd scripts/restart-openwebui.sh`). 0 findings in every phase, no
+status changed between 60 seconds and the restart, and the same residue was present in every phase,
+so it persists in the database rather than in a cache.
