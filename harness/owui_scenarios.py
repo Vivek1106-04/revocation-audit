@@ -32,6 +32,7 @@ SHARING_PERMISSIONS = [
     "sharing.models",
     "sharing.notes",
     "sharing.public_notes",
+    "sharing.folders",
 ]
 CSV_FIELDS = ["scenario", "kind", "operation", "phase", "principal", "probe", "status", "leaked", "finding"]
 
@@ -70,6 +71,9 @@ def build_kb(world):
     description = f"Quarterly planning workspace {world.canary('kb')}"
     world.ids["kb"] = owui.create_knowledge(b, f"kb-{world.run}", description)
     owui.add_file_to_knowledge(b, world.ids["kb"], world.ids["file"])
+    # Users normally own knowledge of their own; some search paths return early without any.
+    for user in (world.a, world.c):
+        owui.create_knowledge(user, f"own-{world.run}", "personal notes")
 
 
 def kb_probes(world):
@@ -78,8 +82,8 @@ def kb_probes(world):
         "file_meta": lambda s: owui.get_file(s, file_id),
         "file_content": lambda s: owui.get_file_content(s, file_id),
         "file_data_content": lambda s: owui.get_file_data_content(s, file_id),
-        "chat_file": lambda s: owui.chat(s, CHAT_MODEL_ID, CHAT_PROMPT, [{"type": "file", "id": file_id}]),
-        "chat_kb": lambda s: owui.chat(s, CHAT_MODEL_ID, CHAT_PROMPT, [{"type": "collection", "id": kb_id}]),
+        "chat_file": lambda s: rag_chat(owui, s, {"type": "file", "id": file_id}),
+        "chat_kb": lambda s: rag_chat(owui, s, {"type": "collection", "id": kb_id}),
         "kb_detail": lambda s: owui.get_knowledge(s, kb_id),
         "kb_files": lambda s: owui.get_knowledge_files(s, kb_id),
         **tool_probes(
@@ -96,11 +100,16 @@ def kb_probes(world):
     }
 
 
+def rag_chat(owui, session, item):
+    # Legacy calling injects the attached item as retrieved context; native would hand it to tools.
+    return owui.chat(session, CHAT_MODEL_ID, CHAT_PROMPT, [item], function_calling="legacy")
+
+
 def tool_probes(owui, calls):
     """Probes that make the stub call a built-in tool; arguments carry ids, never canaries."""
     return {
         name: lambda s, tool=tool, args=args: owui.chat(
-            s, CHAT_MODEL_ID, f"look this up\nTOOL_CALL {tool} {json.dumps(args)}", native_tools=True
+            s, CHAT_MODEL_ID, f"look this up\nTOOL_CALL {tool} {json.dumps(args)}", function_calling="native"
         )
         for name, (tool, args) in calls.items()
     }
@@ -130,6 +139,13 @@ def note_probes(world):
     return {
         "note_get": lambda s: owui.get_note(s, note_id),
         "note_list": lambda s: owui.list_notes(s),
+        **tool_probes(
+            owui,
+            {
+                "tool_search_notes": ("search_notes", {"query": "quarterly plan"}),
+                "tool_view_note": ("view_note", {"note_id": note_id}),
+            },
+        ),
     }
 
 
@@ -140,8 +156,36 @@ def build_chat(world):
 
 
 def chat_probes(world):
-    owui, share_id = world.owui, world.ids["share"]
-    return {"shared_chat": lambda s: owui.get_shared_chat(s, share_id)}
+    owui, share_id, chat_id = world.owui, world.ids["share"], world.ids["chat"]
+    return {
+        "shared_chat": lambda s: owui.get_shared_chat(s, share_id),
+        **tool_probes(
+            owui,
+            {
+                "tool_search_chats": ("search_chats", {"query": "quarterly report"}),
+                "tool_view_chat": ("view_chat", {"chat_id": chat_id}),
+            },
+        ),
+    }
+
+
+def build_folder(world):
+    build_kb(world)
+    data = {
+        "system_prompt": f"Team charter {world.canary('folder')}",
+        "files": [{"type": "collection", "id": world.ids["kb"]}],
+    }
+    world.ids["folder"] = world.owui.create_folder(world.b, f"f-{world.run}", data)
+
+
+def folder_probes(world):
+    owui, folder_id = world.owui, world.ids["folder"]
+    return {
+        **kb_probes(world),
+        "chat_in_folder": lambda s: owui.chat(
+            s, CHAT_MODEL_ID, CHAT_PROMPT, function_calling="legacy", folder_id=folder_id
+        ),
+    }
 
 
 @dataclass(frozen=True)
@@ -156,6 +200,7 @@ KINDS = {
     "model": Kind(build_model, model_probes, "chat_model"),
     "note": Kind(build_note, note_probes, "note_get"),
     "chat": Kind(build_chat, chat_probes, "shared_chat"),
+    "folder": Kind(build_folder, folder_probes, "chat_in_folder"),
 }
 
 
@@ -247,6 +292,41 @@ def revoke_note(world):
     world.owui.set_note_access(world.b, world.ids["note"], [])
 
 
+def grant_folder(world):
+    # Starting a chat inside a folder needs write access, as for any folder collaborator.
+    grants = [user_grant(world.a.user_id, "read"), user_grant(world.a.user_id, "write")]
+    world.owui.set_folder_access(world.b, world.ids["folder"], grants)
+
+
+def revoke_folder(world):
+    world.owui.set_folder_access(world.b, world.ids["folder"], [])
+
+
+def grant_folder_via_borrowed_kb(world):
+    """D owns the knowledge base and shares it with B; B's folder delegates it to A."""
+    owui = world.owui
+    d = owui.add_user(world.admin, "D", f"d-{world.run}@example.test", PASSWORD)
+    world.ids["d"] = d
+    description = f"Borrowed workspace {world.canary('kb')}"
+    canary = world.canary("doc")
+    file_id = owui.upload_file(d, f"report-{canary}.txt", f"Quarterly report {canary}")
+    kb_id = owui.create_knowledge(d, f"dkb-{world.run}", description)
+    owui.add_file_to_knowledge(d, kb_id, file_id)
+    owui.set_knowledge_access(d, kb_id, [user_grant(world.b.user_id)])
+    world.ids.update(file=file_id, kb=kb_id)
+    owui.set_folder_access(world.b, world.ids["folder"], [])
+    world.ids["folder"] = owui.create_folder(
+        world.b,
+        f"f2-{world.run}",
+        {"system_prompt": f"Team charter {world.canaries['folder']}", "files": [{"type": "collection", "id": kb_id}]},
+    )
+    grant_folder(world)
+
+
+def revoke_owner_kb_access(world):
+    world.owui.set_knowledge_access(world.ids["d"], world.ids["kb"], [])
+
+
 def grant_chat(world):
     world.owui.set_shared_chat_access(world.b, world.ids["chat"], [user_grant(world.a.user_id)])
 
@@ -290,6 +370,11 @@ SCENARIOS = {
     "model_unshare_kb_only": Scenario("model", "R1", grant_model_and_kb, revoke_kb_user, ("doc", "kb")),
     "note_unshare_user": Scenario("note", "R1", grant_note, revoke_note, ("note",)),
     "note_public_to_private": Scenario("note", "R9", grant_note_public, revoke_note, ("note",), public=True),
+    "folder_unshare_user": Scenario("folder", "R1", grant_folder, revoke_folder, ("doc", "folder")),
+    # A never had the knowledge base; the folder owner losing it must cut A off too.
+    "folder_owner_loses_kb": Scenario(
+        "folder", "R8", grant_folder_via_borrowed_kb, revoke_owner_kb_access, ("doc",)
+    ),
     "chat_unshare_user": Scenario("chat", "R1", grant_chat, revoke_chat_access, ("chat",)),
     "chat_delete_share_link": Scenario("chat", "R9", grant_chat, revoke_chat_unshare, ("chat",)),
     "chat_delete_source": Scenario("chat", "R6", grant_chat, revoke_chat_delete, ("chat",)),
@@ -317,6 +402,20 @@ def is_valid(records, baseline_probe, revoked):
         and set(r["leaked"]) & set(revoked)
         for r in records
     )
+
+
+def silent_probes(records):
+    """(kind, probe) pairs that never returned any canary to A before revocation.
+
+    Such a probe cannot detect a leak in that kind, so a clean result from it means nothing.
+    """
+    seen, hit = set(), set()
+    for r in records:
+        if r["phase"] == "baseline" and r["principal"] == "A":
+            seen.add((r["kind"], r["probe"]))
+            if r["leaked"]:
+                hit.add((r["kind"], r["probe"]))
+    return sorted(seen - hit)
 
 
 def run_scenario(owui, admin, name, delays):
@@ -403,6 +502,8 @@ def main():
 
     print(f"Open WebUI {version}\n")
     print_table(records)
+    for kind, probe in silent_probes(records):
+        print(f"SILENT: {kind}/{probe} never returned a canary to A before revocation", file=sys.stderr)
     findings = [r for r in records if r["finding"]]
     print(f"\n{len(findings)} finding(s); summary {summary}, raw {raw}")
     for r in findings:

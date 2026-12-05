@@ -1,7 +1,7 @@
 import unittest
 
 from harness.adapters.openwebui import Response
-from harness.owui_scenarios import KINDS, SCENARIOS, is_finding, is_valid, leaked
+from harness.owui_scenarios import KINDS, SCENARIOS, is_finding, is_valid, leaked, silent_probes
 
 CANARIES = {"doc": "CANARY-run1-doc-0123", "model": "CANARY-run1-model-4567"}
 
@@ -58,12 +58,33 @@ class ValidityTest(unittest.TestCase):
         self.assertFalse(is_valid([], "file_content", ("doc",)))
 
 
+class SilentProbesTest(unittest.TestCase):
+    def rec(self, probe, phase="baseline", principal="A", leaked=(), kind="kb"):
+        return {"kind": kind, "probe": probe, "phase": phase, "principal": principal, "leaked": list(leaked)}
+
+    def test_probe_that_never_saw_a_canary_is_silent(self):
+        records = [self.rec("p1", leaked=["doc"]), self.rec("p2"), self.rec("p2")]
+        self.assertEqual(silent_probes(records), [("kb", "p2")])
+
+    def test_one_hit_in_any_scenario_is_enough(self):
+        self.assertEqual(silent_probes([self.rec("p1"), self.rec("p1", leaked=["kb"])]), [])
+
+    def test_only_a_at_baseline_counts(self):
+        records = [self.rec("p1", phase="after+0s", leaked=["doc"]), self.rec("p1", principal="C", leaked=["doc"])]
+        self.assertEqual(silent_probes(records), [])
+        self.assertEqual(silent_probes(records + [self.rec("p1")]), [("kb", "p1")])
+
+    def test_kinds_are_separate(self):
+        records = [self.rec("p1", leaked=["doc"]), self.rec("p1", kind="note")]
+        self.assertEqual(silent_probes(records), [("note", "p1")])
+
+
 class RegistryTest(unittest.TestCase):
     def test_every_scenario_names_a_known_kind_operation_and_resource(self):
         for name, scenario in SCENARIOS.items():
             self.assertIn(scenario.kind, KINDS, name)
             self.assertRegex(scenario.operation, r"^R[1-9]$", name)
-            self.assertTrue(set(scenario.revoked) <= {"doc", "kb", "model", "note", "chat"}, name)
+            self.assertTrue(set(scenario.revoked) <= {"doc", "kb", "model", "note", "chat", "folder"}, name)
 
 
 if __name__ == "__main__":

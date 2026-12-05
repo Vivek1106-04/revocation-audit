@@ -257,6 +257,17 @@ class OpenWebUI:
     def delete_note(self, session, note_id):
         return self.call("DELETE", f"/api/v1/notes/{note_id}/delete", session)
 
+    # Folders
+
+    def create_folder(self, session, name, data):
+        return self.call("POST", "/api/v1/folders/", session, json_body={"name": name, "data": data})["id"]
+
+    def set_folder_access(self, session, folder_id, access_grants):
+        path = f"/api/v1/folders/{folder_id}/access/update"
+        result = self.call("POST", path, session, json_body={"access_grants": access_grants})
+        check_grants(f"POST {path}", access_grants, result["access_grants"])
+        return result
+
     # Chats
 
     def create_chat(self, session, title, user_text, assistant_text):
@@ -323,10 +334,14 @@ class OpenWebUI:
     def get_shared_chat(self, session, share_id):
         return self.request("GET", f"/api/v1/chats/share/{share_id}", session)
 
-    def chat(self, session, model, prompt, files=None, native_tools=False):
+    def chat(self, session, model, prompt, files=None, function_calling=None, folder_id=None):
         """Chat the way the web UI does: the server creates a saved chat, runs the reply in the
         background and stores it. This is the only path that runs tool calls, and the plain API
         path crashes on some versions without a chat id.
+
+        function_calling: "native" runs built-in tools (older versions default to prompt-based
+        calling); "legacy" injects attached files as retrieved context instead of offering tools.
+        None keeps the model's own setting.
 
         Returns a Response whose body is the stored assistant message, or the error response.
         """
@@ -342,9 +357,10 @@ class OpenWebUI:
             "messages": [{"role": "user", "content": prompt}],
             "files": files or [],
         }
-        if native_tools:
-            # Older versions default to prompt-based tool calling.
-            body["params"] = {"function_calling": "native"}
+        if function_calling:
+            body["params"] = {"function_calling": function_calling}
+        if folder_id:
+            body["folder_id"] = folder_id
         started = self.request("POST", "/api/chat/completions", session, json_body=body)
         if not started.ok:
             return started
