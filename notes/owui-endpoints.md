@@ -200,10 +200,37 @@ without a `chat_id`, so the adapter uses the saved-chat flow for every chat prob
 |---|---|---|---|---|
 | Stale `meta.collection_name` (PR #29937) | 0.11.3 | 0.11.4 | file probes, R6 file removed from KB | reproduced; clean on fix |
 | CVE-2026-54016, GHSA-cx9v-4qj2-jrw6 | 0.9.5 | 0.9.6 | `search_knowledge_files` tool, control user C and A after R1 | reproduced; clean on fix |
-| CVE-2026-87017 (0.11.1 changelog) | 0.11.0 | 0.11.1 | `query_knowledge_bases` tool | not reproducible on Chroma |
+| CVE-2026-87017 (0.11.1 changelog) | 0.11.0 + Milvus | 0.11.1 + Milvus | `query_knowledge_bases` tool, C and A after R1 | reproduced; clean on fix and on 0.11.0 + Chroma |
 
 CVE-2026-87017: in 0.11.0, `query_knowledge_bases` restricts the KB-metadata vector search with
 `filter={'knowledge_base_id': {'$in': accessible_ids}}`. Chroma passes it as `where=` and honors it, but
 the `search` methods of Qdrant, Milvus, OpenSearch and Weaviate take `filter` and never use it (fixed
-in 0.11.1). Reproducing it needs one of those backends; Milvus Lite (`MILVUS_URI` defaults to a local
-file) needs no server.
+in 0.11.1). Reproduced with Milvus Lite (`VECTOR_DB=milvus scripts/serve-openwebui.sh 0.11.0`; `MILVUS_URI`
+defaults to a local file, needs `pymilvus` and `milvus-lite` in the venv). Two preconditions: the KB
+description must carry a canary (the tool searches KB metadata), and the probing user must own at least
+one KB, because the tool returns early for a user with no accessible KBs and never reaches the search.
+
+## Tool channels and folder delegation on 0.13.5
+
+Probes added per resource kind, each driven by a scripted stub tool call:
+
+- KB: `search_knowledge_files`, `query_knowledge_files` (by id and across all), `view_knowledge_file`,
+  `query_knowledge_bases`, `search_knowledge_bases`. All returned canaries to A before revocation and
+  nothing after, nor to C.
+- Notes: `search_notes`, `view_note`. Same result.
+- Chats: `search_chats`, `view_chat` only cover the caller's own chats, so they never return a chat
+  shared with A even before revocation (reported as silent probes; still checked for C and A after).
+- `list_knowledge` and `view_file` are only offered when the model has attached knowledge.
+
+Folders: a shared folder carries a system prompt and knowledge items. A collaborator needs write access
+to start a chat in it (`has_folder_write_access`). At chat time the folder is re-checked
+(`has_folder_access`) and its knowledge is filtered to what the folder owner can still read
+(`get_owner_accessible_folder_files`), so A reaches B's KB through the folder without any KB grant.
+Both revocations are enforced: unsharing the folder (A gets 403), and transitive loss, where D revokes
+B's access to the KB that B's folder delegates to A (A keeps the folder prompt, loses the document).
+
+Probe hygiene: the runner reports probes that never returned a canary to A before revocation
+(`SILENT:`), because a clean result from such a probe proves nothing. This caught a regression where
+RAG probes silently stopped injecting context after the switch to the saved-chat flow: native function
+calling (the default) hands attached files to tools instead. RAG probes now pin
+`function_calling: "legacy"`.
