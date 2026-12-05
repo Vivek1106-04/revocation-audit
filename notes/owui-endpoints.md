@@ -92,7 +92,7 @@ Path 3 reads a stored KB reference. `process_file` sets `meta.collection_name = 
 (`routers/knowledge.py:1593-1680`). So after a file leaves a KB with retention on, any reader of that
 KB still passes the check.
 
-Reproduced on 0.11.3 (`python -m harness.owui_validation`, scenario `file_removed_from_kb_retained`):
+Reproduced on 0.11.3 (`python -m harness.owui_scenarios --scenario kb_file_removed_retained`):
 after B removes the file from the KB with `delete_file=false`, A (still a KB reader) gets 200 with the
 canary from `files/{id}`, `files/{id}/content`, `files/{id}/data/content`, and chat with
 `{"type": "file"}`. The DB shows no `knowledge_file` row but `meta.collection_name` still set.
@@ -159,3 +159,28 @@ the revocation angle is R5 (deleted user, re-created email gets a new id?) and m
 - Whether model-attached knowledge re-checks the chatting user's KB access (legacy path).
 - Whether `GET /api/v1/knowledge/{id}/files` and `/search/files` list files from KBs the user lost.
 - R5: does a re-created user with the same email inherit any grants, chats or memories?
+
+## 0.13.5 (latest at time of testing)
+
+Routes used by the adapter are unchanged; 0.13.5 only adds routes. Access-model changes that matter:
+
+- Nested groups: `GroupForm.parent_group_id`. A member of a child group inherits every ancestor's
+  grants (`include_inherited=True`, used in all 72 access-path lookups; the 6 lookups without it only
+  build display lists). Clearing a parent needs an explicit `"parent_group_id": null` on
+  `POST /api/v1/groups/id/{id}/update`.
+- Sharing needs per-resource permissions (`sharing.knowledge`, `sharing.notes`, `sharing.models`, and
+  `sharing.public_*` for `*` grants), all off by default. A disallowed share is now rejected with 403
+  (`validate_access_grants`) instead of silently stripped.
+- Shared chats are snapshots served at `GET /api/v1/chats/share/{share_id}`; grants are keyed on the
+  source chat id (`resource_type='shared_chat'`), set via `POST /api/v1/chats/shared/{chat_id}/access/update`.
+- Model-attached knowledge is re-checked against the chatting user's KB access
+  (`retrieval/utils.py`, collection branch). Only `type: "file"` items are checked at model create time.
+- The chat route resolves models from `app.state.MODELS`, rebuilt by `GET /api/models`. A newly created
+  model returns 400 "Model not found" until that list is refreshed. Per-model access itself is checked
+  against the DB, so the cache did not keep revoked or deleted models usable.
+- Built-in knowledge tools (`tools/builtin.py`) only run with native function calling. The stub never
+  issues tool calls, so these channels are not covered yet.
+
+Matrix result (`python -m harness.owui_scenarios --delays 0,5`, summary in `results/owui-0.13.5.csv`):
+17 scenarios across KB files, models, notes and shared chats, operations R1, R2, R5, R6, R7, R8, R9,
+probed at 0s and 5s after revocation. All baselines valid, 0 findings.
