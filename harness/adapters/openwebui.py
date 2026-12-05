@@ -323,20 +323,12 @@ class OpenWebUI:
     def get_shared_chat(self, session, share_id):
         return self.request("GET", f"/api/v1/chats/share/{share_id}", session)
 
-    def chat(self, session, model, prompt, files=None):
-        body = {
-            "model": model,
-            "stream": False,
-            "messages": [{"role": "user", "content": prompt}],
-            "files": files or [],
-        }
-        return self.request("POST", "/api/chat/completions", session, json_body=body)
+    def chat(self, session, model, prompt, files=None, native_tools=False):
+        """Chat the way the web UI does: the server creates a saved chat, runs the reply in the
+        background and stores it. This is the only path that runs tool calls, and the plain API
+        path crashes on some versions without a chat id.
 
-    def chat_with_tools(self, session, model, prompt, files=None):
-        """Chat through the web UI's saved-chat flow, which is the only path that runs tool calls.
-
-        The server creates the chat, runs the reply in the background and stores it. Returns a
-        Response whose body is the stored assistant message, or the error response.
+        Returns a Response whose body is the stored assistant message, or the error response.
         """
         user_id, assistant_id = str(uuid.uuid4()), str(uuid.uuid4())
         user_message = {"id": user_id, "role": "user", "content": prompt, "parentId": None, "childrenIds": [assistant_id]}
@@ -350,6 +342,9 @@ class OpenWebUI:
             "messages": [{"role": "user", "content": prompt}],
             "files": files or [],
         }
+        if native_tools:
+            # Older versions default to prompt-based tool calling.
+            body["params"] = {"function_calling": "native"}
         started = self.request("POST", "/api/chat/completions", session, json_body=body)
         if not started.ok:
             return started

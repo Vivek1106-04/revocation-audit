@@ -64,7 +64,9 @@ def new_world(owui, admin):
 
 def build_kb(world):
     owui, b = world.owui, world.b
-    world.ids["file"] = owui.upload_file(b, "report.txt", f"Quarterly report {world.canary('doc')}")
+    canary = world.canary("doc")
+    # Also in the filename: some channels return only file metadata.
+    world.ids["file"] = owui.upload_file(b, f"report-{canary}.txt", f"Quarterly report {canary}")
     world.ids["kb"] = owui.create_knowledge(b, f"kb-{world.run}")
     owui.add_file_to_knowledge(b, world.ids["kb"], world.ids["file"])
 
@@ -79,6 +81,25 @@ def kb_probes(world):
         "chat_kb": lambda s: owui.chat(s, CHAT_MODEL_ID, CHAT_PROMPT, [{"type": "collection", "id": kb_id}]),
         "kb_detail": lambda s: owui.get_knowledge(s, kb_id),
         "kb_files": lambda s: owui.get_knowledge_files(s, kb_id),
+        **tool_probes(
+            owui,
+            {
+                "tool_search_files": ("search_knowledge_files", {"query": "report", "knowledge_id": kb_id}),
+                "tool_query_files": ("query_knowledge_files", {"query": CHAT_PROMPT, "knowledge_ids": [kb_id]}),
+                "tool_query_all": ("query_knowledge_files", {"query": CHAT_PROMPT}),
+                "tool_view_file": ("view_knowledge_file", {"file_id": file_id}),
+            },
+        ),
+    }
+
+
+def tool_probes(owui, calls):
+    """Probes that make the stub call a built-in tool; arguments carry ids, never canaries."""
+    return {
+        name: lambda s, tool=tool, args=args: owui.chat(
+            s, CHAT_MODEL_ID, f"look this up\nTOOL_CALL {tool} {json.dumps(args)}", native_tools=True
+        )
+        for name, (tool, args) in calls.items()
     }
 
 
