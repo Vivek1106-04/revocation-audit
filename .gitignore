@@ -1,0 +1,26 @@
+# Local planning notes
+PLAN.md
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+
+# Platform virtual environments and data directories
+envs/
+data/
+*.db
+
+# Raw experiment output
+results/raw/
+
+# Private disclosure drafts
+advisories/
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
