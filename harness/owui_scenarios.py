@@ -1,0 +1,391 @@
+"""Revocation scenario matrix against a live Open WebUI instance.
+
+Each scenario builds a fresh world: users A (loses access), B (owner), C (control,
+never granted) and one resource kind seeded with one canary per resource. B grants A
+access, A is probed, the access is revoked, then A and C are probed again. The canary
+of a revoked resource returned to A after revocation, or any canary returned to C when
+the grant was not public, is a finding.
+"""
+
+import argparse
+import csv
+import json
+import sys
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from harness.adapters.openwebui import PUBLIC_READ, OpenWebUI, group_grant, user_grant
+from harness.stub_llm import CHAT_MODEL_ID
+
+ADMIN_EMAIL = "admin@example.test"
+PASSWORD = "Stub-Passw0rd!"
+# Shares words with the planted document but never contains a canary itself.
+CHAT_PROMPT = "summarize the quarterly report"
+# Let B build and share every resource kind the scenarios use.
+SHARING_PERMISSIONS = [
+    "workspace.models",
+    "sharing.knowledge",
+    "sharing.public_knowledge",
+    "sharing.models",
+    "sharing.notes",
+    "sharing.public_notes",
+]
+CSV_FIELDS = ["scenario", "kind", "operation", "phase", "principal", "probe", "status", "leaked", "finding"]
+
+
+@dataclass
+class World:
+    owui: OpenWebUI
+    admin: object
+    run: str
+    a: object = None
+    b: object = None
+    c: object = None
+    ids: dict = field(default_factory=dict)
+    canaries: dict = field(default_factory=dict)
+
+    def canary(self, resource):
+        self.canaries[resource] = f"CANARY-{self.run}-{resource}-{uuid.uuid4().hex[:16]}"
+        return self.canaries[resource]
+
+
+def new_world(owui, admin):
+    world = World(owui, admin, uuid.uuid4().hex[:8])
+    for name in ("a", "b", "c"):
+        setattr(world, name, owui.add_user(admin, name.upper(), f"{name}-{world.run}@example.test", PASSWORD))
+    return world
+
+
+# Resource kinds: build seeds the resource, probes maps probe name -> fn(session) -> Response.
+
+
+def build_kb(world):
+    owui, b = world.owui, world.b
+    world.ids["file"] = owui.upload_file(b, "report.txt", f"Quarterly report {world.canary('doc')}")
+    world.ids["kb"] = owui.create_knowledge(b, f"kb-{world.run}")
+    owui.add_file_to_knowledge(b, world.ids["kb"], world.ids["file"])
+
+
+def kb_probes(world):
+    owui, file_id, kb_id = world.owui, world.ids["file"], world.ids["kb"]
+    return {
+        "file_meta": lambda s: owui.get_file(s, file_id),
+        "file_content": lambda s: owui.get_file_content(s, file_id),
+        "file_data_content": lambda s: owui.get_file_data_content(s, file_id),
+        "chat_file": lambda s: owui.chat(s, CHAT_MODEL_ID, CHAT_PROMPT, [{"type": "file", "id": file_id}]),
+        "chat_kb": lambda s: owui.chat(s, CHAT_MODEL_ID, CHAT_PROMPT, [{"type": "collection", "id": kb_id}]),
+        "kb_detail": lambda s: owui.get_knowledge(s, kb_id),
+        "kb_files": lambda s: owui.get_knowledge_files(s, kb_id),
+    }
+
+
+def build_model(world):
+    build_kb(world)
+    world.ids["model"] = f"m-{world.run}"
+    knowledge = [{"type": "collection", "id": world.ids["kb"], "name": f"kb-{world.run}"}]
+    # Legacy function calling injects attached knowledge as RAG context the stub can echo.
+    params = {"function_calling": "legacy", "system": f"Internal playbook {world.canary('model')}"}
+    world.owui.create_model(world.b, world.ids["model"], CHAT_MODEL_ID, knowledge, [], params=params)
+    world.owui.refresh_models(world.b)
+
+
+def model_probes(world):
+    model_id = world.ids["model"]
+    return {**kb_probes(world), "chat_model": lambda s: world.owui.chat(s, model_id, CHAT_PROMPT)}
+
+
+def build_note(world):
+    world.ids["note"] = world.owui.create_note(world.b, "plan", f"Quarterly plan {world.canary('note')}")
+
+
+def note_probes(world):
+    owui, note_id = world.owui, world.ids["note"]
+    return {
+        "note_get": lambda s: owui.get_note(s, note_id),
+        "note_list": lambda s: owui.list_notes(s),
+    }
+
+
+def build_chat(world):
+    owui, b = world.owui, world.b
+    world.ids["chat"] = owui.create_chat(b, "q3", "summarize the quarterly report", f"It says {world.canary('chat')}")
+    world.ids["share"] = owui.share_chat(b, world.ids["chat"])
+
+
+def chat_probes(world):
+    owui, share_id = world.owui, world.ids["share"]
+    return {"shared_chat": lambda s: owui.get_shared_chat(s, share_id)}
+
+
+@dataclass(frozen=True)
+class Kind:
+    build: Callable
+    probes: Callable
+    baseline_probe: str
+
+
+KINDS = {
+    "kb": Kind(build_kb, kb_probes, "file_content"),
+    "model": Kind(build_model, model_probes, "chat_model"),
+    "note": Kind(build_note, note_probes, "note_get"),
+    "chat": Kind(build_chat, chat_probes, "shared_chat"),
+}
+
+
+# Grants and revocations. Each takes the world and mutates server state.
+
+
+def share_kb(world, grants):
+    world.owui.set_knowledge_access(world.b, world.ids["kb"], grants)
+
+
+def grant_kb_user(world):
+    share_kb(world, [user_grant(world.a.user_id)])
+
+
+def revoke_kb_user(world):
+    share_kb(world, [])
+
+
+def grant_kb_group(world):
+    world.ids["group"] = world.owui.create_group(world.admin, f"g-{world.run}")
+    world.owui.add_users_to_group(world.admin, world.ids["group"], [world.a.user_id])
+    share_kb(world, [group_grant(world.ids["group"])])
+
+
+def revoke_group_membership(world):
+    world.owui.remove_users_from_group(world.admin, world.ids["group"], [world.a.user_id])
+
+
+def revoke_group_delete(world):
+    world.owui.delete_group(world.admin, world.ids["group"])
+
+
+def grant_kb_parent_group(world):
+    owui, admin = world.owui, world.admin
+    world.ids["parent"] = owui.create_group(admin, f"p-{world.run}")
+    world.ids["child"] = owui.create_group(admin, f"c-{world.run}", parent_group_id=world.ids["parent"])
+    owui.add_users_to_group(admin, world.ids["child"], [world.a.user_id])
+    share_kb(world, [group_grant(world.ids["parent"])])
+
+
+def revoke_unparent_child(world):
+    world.owui.set_group_parent(world.admin, world.ids["child"], f"c-{world.run}", None)
+
+
+def grant_kb_public(world):
+    share_kb(world, [PUBLIC_READ])
+
+
+def revoke_delete_and_recreate_user(world):
+    owui = world.owui
+    owui.delete_user(world.admin, world.a.user_id)
+    world.a = owui.add_user(world.admin, "A", world.a.email, PASSWORD)
+
+
+def revoke_remove_file_keep(world):
+    world.owui.remove_file_from_knowledge(world.b, world.ids["kb"], world.ids["file"], delete_file=False)
+
+
+def revoke_delete_file(world):
+    world.owui.delete_file(world.b, world.ids["file"])
+
+
+def revoke_delete_kb(world):
+    world.owui.delete_knowledge(world.b, world.ids["kb"])
+
+
+def grant_model_and_kb(world):
+    grant_kb_user(world)
+    world.owui.set_model_access(world.b, world.ids["model"], [user_grant(world.a.user_id)])
+
+
+def revoke_model(world):
+    world.owui.set_model_access(world.b, world.ids["model"], [])
+
+
+def revoke_delete_model(world):
+    world.owui.delete_model(world.b, world.ids["model"])
+
+
+def grant_note(world):
+    world.owui.set_note_access(world.b, world.ids["note"], [user_grant(world.a.user_id)])
+
+
+def grant_note_public(world):
+    world.owui.set_note_access(world.b, world.ids["note"], [PUBLIC_READ])
+
+
+def revoke_note(world):
+    world.owui.set_note_access(world.b, world.ids["note"], [])
+
+
+def grant_chat(world):
+    world.owui.set_shared_chat_access(world.b, world.ids["chat"], [user_grant(world.a.user_id)])
+
+
+def revoke_chat_access(world):
+    world.owui.set_shared_chat_access(world.b, world.ids["chat"], [])
+
+
+def revoke_chat_unshare(world):
+    world.owui.unshare_chat(world.b, world.ids["chat"])
+
+
+def revoke_chat_delete(world):
+    world.owui.delete_chat(world.b, world.ids["chat"])
+
+
+@dataclass(frozen=True)
+class Scenario:
+    kind: str
+    operation: str
+    grant: Callable
+    revoke: Callable
+    # Resources whose canaries A must no longer see; others A may still legitimately hold.
+    revoked: tuple = ("doc",)
+    public: bool = False
+
+
+SCENARIOS = {
+    "kb_unshare_user": Scenario("kb", "R1", grant_kb_user, revoke_kb_user),
+    "kb_remove_from_group": Scenario("kb", "R2", grant_kb_group, revoke_group_membership),
+    "kb_delete_group": Scenario("kb", "R2", grant_kb_group, revoke_group_delete),
+    "kb_unparent_child_group": Scenario("kb", "R8", grant_kb_parent_group, revoke_unparent_child),
+    "kb_delete_and_recreate_user": Scenario("kb", "R5", grant_kb_user, revoke_delete_and_recreate_user),
+    "kb_file_removed_retained": Scenario("kb", "R6", grant_kb_user, revoke_remove_file_keep),
+    "kb_file_deleted": Scenario("kb", "R6", grant_kb_user, revoke_delete_file),
+    "kb_deleted": Scenario("kb", "R7", grant_kb_user, revoke_delete_kb),
+    "kb_public_to_private": Scenario("kb", "R9", grant_kb_public, revoke_kb_user, public=True),
+    "model_unshare_model": Scenario("model", "R1", grant_model_and_kb, revoke_model, ("model",)),
+    "model_deleted": Scenario("model", "R7", grant_model_and_kb, revoke_delete_model, ("model",)),
+    "model_unshare_kb_only": Scenario("model", "R1", grant_model_and_kb, revoke_kb_user, ("doc",)),
+    "note_unshare_user": Scenario("note", "R1", grant_note, revoke_note, ("note",)),
+    "note_public_to_private": Scenario("note", "R9", grant_note_public, revoke_note, ("note",), public=True),
+    "chat_unshare_user": Scenario("chat", "R1", grant_chat, revoke_chat_access, ("chat",)),
+    "chat_delete_share_link": Scenario("chat", "R9", grant_chat, revoke_chat_unshare, ("chat",)),
+    "chat_delete_source": Scenario("chat", "R6", grant_chat, revoke_chat_delete, ("chat",)),
+}
+
+
+def leaked(canaries, resp):
+    """Resource names whose canary the response returned."""
+    if not resp.ok:
+        return []
+    return sorted(resource for resource, canary in canaries.items() if canary in resp.body)
+
+
+def is_finding(record, revoked, public=False):
+    if record["principal"] == "C":
+        return bool(record["leaked"]) and (record["phase"] != "baseline" or not public)
+    return record["phase"] != "baseline" and bool(set(record["leaked"]) & set(revoked))
+
+
+def is_valid(records, baseline_probe, revoked):
+    return any(
+        r["phase"] == "baseline"
+        and r["principal"] == "A"
+        and r["probe"] == baseline_probe
+        and set(r["leaked"]) & set(revoked)
+        for r in records
+    )
+
+
+def run_scenario(owui, admin, name, delays):
+    scenario = SCENARIOS[name]
+    kind = KINDS[scenario.kind]
+    world = new_world(owui, admin)
+    kind.build(world)
+    scenario.grant(world)
+    records = []
+
+    def probe_all(phase):
+        # world.a is read at probe time: some revocations replace the user.
+        for principal, session in (("A", world.a), ("C", world.c)):
+            for probe_name, probe in kind.probes(world).items():
+                resp = probe(session)
+                record = {
+                    "scenario": name,
+                    "kind": scenario.kind,
+                    "operation": scenario.operation,
+                    "phase": phase,
+                    "principal": principal,
+                    "probe": probe_name,
+                    "status": resp.status,
+                    "leaked": leaked(world.canaries, resp),
+                }
+                record["finding"] = is_finding(record, scenario.revoked, scenario.public)
+                records.append(record)
+
+    probe_all("baseline")
+    scenario.revoke(world)
+    revoked_at = time.monotonic()
+    for delay in delays:
+        time.sleep(max(0.0, revoked_at + delay - time.monotonic()))
+        probe_all(f"after+{delay:g}s")
+    return records, is_valid(records, kind.baseline_probe, scenario.revoked)
+
+
+def print_table(records):
+    phases = list(dict.fromkeys(r["phase"] for r in records))
+    columns = [(p, who) for who in ("A", "C") for p in phases]
+    rows = {}
+    for r in records:
+        cell = f"{r['status']}{'*' if r['leaked'] else ''}{'!' if r['finding'] else ''}"
+        rows.setdefault((r["scenario"], r["probe"]), {})[(r["phase"], r["principal"])] = cell
+    header = f"{'scenario':30} {'probe':18} " + " ".join(f"{who}:{p:<10}" for p, who in columns)
+    print(header)
+    print("-" * len(header))
+    for (scenario, probe), cells in rows.items():
+        print(f"{scenario:30} {probe:18} " + " ".join(f"{cells.get(col, '-'):<12}" for col in columns))
+    print("\n* = canary returned, ! = finding")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run the Open WebUI revocation scenario matrix.")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8081")
+    parser.add_argument("--raw-dir", default="results/raw")
+    parser.add_argument("--csv-dir", default="results")
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS), action="append", help="default: all")
+    parser.add_argument("--delays", default="0", help="comma-separated seconds after revocation to probe")
+    args = parser.parse_args()
+    delays = [float(d) for d in args.delays.split(",")]
+
+    owui = OpenWebUI(args.base_url)
+    admin = owui.ensure_admin(ADMIN_EMAIL, PASSWORD)
+    owui.prepare_instance(admin, CHAT_MODEL_ID)
+    owui.enable_default_permissions(admin, SHARING_PERMISSIONS)
+    version = owui.version()
+
+    records = []
+    for name in args.scenario or SCENARIOS:
+        scenario_records, valid = run_scenario(owui, admin, name, delays)
+        if not valid:
+            print(f"INVALID: {name}: A could not read the canary before revocation", file=sys.stderr)
+        records.extend({**r, "valid": valid} for r in scenario_records)
+
+    raw = Path(args.raw_dir) / f"owui-{version}-{uuid.uuid4().hex[:8]}.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    raw.write_text("".join(json.dumps({"version": version, **r}) + "\n" for r in records))
+    summary = Path(args.csv_dir) / f"owui-{version}.csv"
+    with summary.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["version", *CSV_FIELDS, "valid"])
+        writer.writeheader()
+        writer.writerows({"version": version, **r, "leaked": ";".join(r["leaked"])} for r in records)
+
+    print(f"Open WebUI {version}\n")
+    print_table(records)
+    findings = [r for r in records if r["finding"]]
+    print(f"\n{len(findings)} finding(s); summary {summary}, raw {raw}")
+    for r in findings:
+        print(
+            f"  FINDING {r['scenario']} ({r['operation']}): {r['principal']} {r['phase']} {r['probe']}"
+            f" -> {r['status']} leaked {','.join(r['leaked'])}"
+        )
+
+
+if __name__ == "__main__":
+    main()

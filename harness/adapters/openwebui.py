@@ -110,7 +110,7 @@ class OpenWebUI:
 
     def prepare_instance(self, admin, model_id):
         """Let users create knowledge bases and let everyone chat with model_id."""
-        self.enable_default_permission(admin, "workspace", "knowledge")
+        self.enable_default_permissions(admin, ["workspace.knowledge"])
         if self.request("GET", f"/api/v1/models/model?id={model_id}", admin).status != 200:
             self.register_model(admin, model_id, [PUBLIC_READ])
 
@@ -132,9 +132,12 @@ class OpenWebUI:
     def delete_user(self, admin, user_id):
         return self.call("DELETE", f"/api/v1/users/{user_id}", admin)
 
-    def enable_default_permission(self, admin, section, key):
+    def enable_default_permissions(self, admin, keys):
+        """Turn on dotted permission keys such as "workspace.knowledge" for all users."""
         permissions = self.call("GET", "/api/v1/users/default/permissions", admin)
-        permissions[section][key] = True
+        for dotted in keys:
+            section, key = dotted.split(".")
+            permissions[section][key] = True
         return self.call("POST", "/api/v1/users/default/permissions", admin, json_body=permissions)
 
     @staticmethod
@@ -143,9 +146,16 @@ class OpenWebUI:
 
     # Groups
 
-    def create_group(self, admin, name):
-        body = {"name": name, "description": ""}
+    def create_group(self, admin, name, parent_group_id=None):
+        body = {"name": name, "description": "", "parent_group_id": parent_group_id}
         return self.call("POST", "/api/v1/groups/create", admin, json_body=body)["id"]
+
+    def set_group_parent(self, admin, group_id, name, parent_group_id):
+        body = {"name": name, "description": "", "parent_group_id": parent_group_id}
+        return self.call("POST", f"/api/v1/groups/id/{group_id}/update", admin, json_body=body)
+
+    def delete_group(self, admin, group_id):
+        return self.call("DELETE", f"/api/v1/groups/id/{group_id}/delete", admin)
 
     def add_users_to_group(self, admin, group_id, user_ids):
         return self.call("POST", f"/api/v1/groups/id/{group_id}/users/add", admin, json_body={"user_ids": user_ids})
@@ -159,6 +169,32 @@ class OpenWebUI:
     def register_model(self, admin, model_id, access_grants):
         body = {"id": model_id, "name": model_id, "meta": {}, "params": {}, "access_grants": access_grants}
         return self.call("POST", "/api/v1/models/create", admin, json_body=body)
+
+    def create_model(self, session, model_id, base_model_id, knowledge, access_grants, params=None):
+        body = {
+            "id": model_id,
+            "base_model_id": base_model_id,
+            "name": model_id,
+            "meta": {"knowledge": knowledge},
+            "params": params or {},
+            "access_grants": access_grants,
+        }
+        result = self.call("POST", "/api/v1/models/create", session, json_body=body)
+        check_grants("POST /api/v1/models/create", access_grants, result["access_grants"])
+        return result
+
+    def refresh_models(self, session):
+        """The chat route resolves models from an in-memory list rebuilt by this call, as the web UI does on load."""
+        return self.call("GET", "/api/models", session)
+
+    def delete_model(self, session, model_id):
+        return self.call("POST", "/api/v1/models/model/delete", session, json_body={"id": model_id})
+
+    def set_model_access(self, session, model_id, access_grants):
+        path = "/api/v1/models/model/access/update"
+        result = self.call("POST", path, session, json_body={"id": model_id, "access_grants": access_grants})
+        check_grants(f"POST {path}", access_grants, result["access_grants"])
+        return result
 
     # Files
 
@@ -200,15 +236,63 @@ class OpenWebUI:
     def set_knowledge_access(self, session, knowledge_id, access_grants):
         path = f"/api/v1/knowledge/{knowledge_id}/access/update"
         result = self.call("POST", path, session, json_body={"access_grants": access_grants})
-        applied = {(g["principal_type"], g["principal_id"], g["permission"]) for g in result["access_grants"]}
-        requested = {(g["principal_type"], g["principal_id"], g["permission"]) for g in access_grants}
-        if applied != requested:
-            # The server silently strips grants the caller may not give.
-            raise OpenWebUIError("POST", path, 200, f"grants not applied as requested: {sorted(applied)}")
+        check_grants(f"POST {path}", access_grants, result["access_grants"])
         return result
 
     def delete_knowledge(self, session, knowledge_id):
         return self.call("DELETE", f"/api/v1/knowledge/{knowledge_id}/delete", session)
+
+    # Notes
+
+    def create_note(self, session, title, markdown):
+        body = {"title": title, "data": {"content": {"md": markdown}}, "access_grants": []}
+        return self.call("POST", "/api/v1/notes/create", session, json_body=body)["id"]
+
+    def set_note_access(self, session, note_id, access_grants):
+        path = f"/api/v1/notes/{note_id}/access/update"
+        result = self.call("POST", path, session, json_body={"access_grants": access_grants})
+        check_grants(f"POST {path}", access_grants, result["access_grants"])
+        return result
+
+    def delete_note(self, session, note_id):
+        return self.call("DELETE", f"/api/v1/notes/{note_id}/delete", session)
+
+    # Chats
+
+    def create_chat(self, session, title, user_text, assistant_text):
+        user_id, assistant_id = str(uuid.uuid4()), str(uuid.uuid4())
+        messages = {
+            user_id: {"id": user_id, "parentId": None, "childrenIds": [assistant_id], "role": "user", "content": user_text},
+            assistant_id: {
+                "id": assistant_id,
+                "parentId": user_id,
+                "childrenIds": [],
+                "role": "assistant",
+                "content": assistant_text,
+            },
+        }
+        chat = {
+            "title": title,
+            "models": [],
+            "messages": list(messages.values()),
+            "history": {"messages": messages, "currentId": assistant_id},
+        }
+        return self.call("POST", "/api/v1/chats/new", session, json_body={"chat": chat})["id"]
+
+    def share_chat(self, session, chat_id):
+        return self.call("POST", f"/api/v1/chats/{chat_id}/share", session)["share_id"]
+
+    def set_shared_chat_access(self, session, chat_id, access_grants):
+        path = f"/api/v1/chats/shared/{chat_id}/access/update"
+        self.call("POST", path, session, json_body={"access_grants": access_grants})
+        applied = self.call("GET", f"/api/v1/chats/shared/{chat_id}/access", session)
+        check_grants(f"POST {path}", access_grants, applied)
+
+    def unshare_chat(self, session, chat_id):
+        return self.call("DELETE", f"/api/v1/chats/{chat_id}/share", session)
+
+    def delete_chat(self, session, chat_id):
+        return self.call("DELETE", f"/api/v1/chats/{chat_id}", session)
 
     # Probes
 
@@ -230,6 +314,15 @@ class OpenWebUI:
     def list_knowledge(self, session):
         return self.request("GET", "/api/v1/knowledge/", session)
 
+    def get_note(self, session, note_id):
+        return self.request("GET", f"/api/v1/notes/{note_id}", session)
+
+    def list_notes(self, session):
+        return self.request("GET", "/api/v1/notes/", session)
+
+    def get_shared_chat(self, session, share_id):
+        return self.request("GET", f"/api/v1/chats/share/{share_id}", session)
+
     def chat(self, session, model, prompt, files=None):
         body = {
             "model": model,
@@ -238,6 +331,13 @@ class OpenWebUI:
             "files": files or [],
         }
         return self.request("POST", "/api/chat/completions", session, json_body=body)
+
+
+def check_grants(where, requested, applied):
+    """The server silently strips grants the caller may not give; fail loudly instead."""
+    key = lambda g: (g["principal_type"], g["principal_id"], g["permission"])
+    if {key(g) for g in applied} != {key(g) for g in requested}:
+        raise OpenWebUIError(*where.split(" ", 1), 200, f"grants not applied as requested: {applied}")
 
 
 def _credentials(email, password, name=None):
