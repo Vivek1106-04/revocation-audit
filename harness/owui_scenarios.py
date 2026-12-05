@@ -10,6 +10,8 @@ the grant was not public, is a finding.
 import argparse
 import csv
 import json
+import shlex
+import subprocess
 import sys
 import time
 import uuid
@@ -447,7 +449,7 @@ def silent_probes(records):
     return sorted(seen - hit)
 
 
-def run_scenario(owui, admin, name, delays):
+def run_scenario(owui, admin, name, delays, restart_cmd=None):
     scenario = SCENARIOS[name]
     kind = KINDS[scenario.kind]
     world = new_world(owui, admin)
@@ -480,6 +482,11 @@ def run_scenario(owui, admin, name, delays):
     for delay in delays:
         time.sleep(max(0.0, revoked_at + delay - time.monotonic()))
         probe_all(f"after+{delay:g}s")
+    if restart_cmd:
+        subprocess.run(shlex.split(restart_cmd), check=True)
+        # The model list is in memory only; the web UI rebuilds it on load.
+        owui.refresh_models(admin)
+        probe_all("after-restart")
     return records, is_valid(records, kind.baseline_probe, scenario.revoked)
 
 
@@ -505,6 +512,10 @@ def main():
     parser.add_argument("--csv-dir", default="results")
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), action="append", help="default: all")
     parser.add_argument("--delays", default="0", help="comma-separated seconds after revocation to probe")
+    parser.add_argument(
+        "--restart-cmd",
+        help="command that restarts the instance and returns once it is healthy; adds an after-restart phase",
+    )
     args = parser.parse_args()
     delays = [float(d) for d in args.delays.split(",")]
 
@@ -516,7 +527,7 @@ def main():
 
     records = []
     for name in args.scenario or SCENARIOS:
-        scenario_records, valid = run_scenario(owui, admin, name, delays)
+        scenario_records, valid = run_scenario(owui, admin, name, delays, args.restart_cmd)
         if not valid:
             print(f"INVALID: {name}: A could not read the canary before revocation", file=sys.stderr)
         records.extend({**r, "valid": valid} for r in scenario_records)
