@@ -90,8 +90,17 @@ Read is granted if any of:
 Path 3 reads a stored KB reference. `process_file` sets `meta.collection_name = <kb_id>`
 (`routers/retrieval.py:2050`), and `/knowledge/{id}/file/remove` does not clear it
 (`routers/knowledge.py:1593-1680`). So after a file leaves a KB with retention on, any reader of that
-KB still passes the check. This is the leading candidate for the known stale-reference bug; confirm by
-diffing against 0.11.4 in the next validation step.
+KB still passes the check.
+
+Reproduced on 0.11.3 (`python -m harness.owui_validation`, scenario `file_removed_from_kb_retained`):
+after B removes the file from the KB with `delete_file=false`, A (still a KB reader) gets 200 with the
+canary from `files/{id}`, `files/{id}/content`, `files/{id}/data/content`, and chat with
+`{"type": "file"}`. The DB shows no `knowledge_file` row but `meta.collection_name` still set.
+Chat with the KB itself no longer returns the canary (vectors were deleted). Unsharing and group
+removal were enforced on every probe. Whether this is the advisory's bug: confirm against 0.11.4.
+
+Linking another user's file into one's own KB is blocked: `process_file` only lets non-admins
+process files they own (`routers/retrieval.py:1868-1871`), so `file/add` returns 400.
 
 ## Chat and RAG (C3, C4, C7)
 
