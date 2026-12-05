@@ -97,7 +97,12 @@ after B removes the file from the KB with `delete_file=false`, A (still a KB rea
 canary from `files/{id}`, `files/{id}/content`, `files/{id}/data/content`, and chat with
 `{"type": "file"}`. The DB shows no `knowledge_file` row but `meta.collection_name` still set.
 Chat with the KB itself no longer returns the canary (vectors were deleted). Unsharing and group
-removal were enforced on every probe. Whether this is the advisory's bug: confirm against 0.11.4.
+removal were enforced on every probe.
+
+Fixed in 0.11.4: the `meta.collection_name` branch is deleted from `has_access_to_file`, and the
+changelog says "A file's access through a knowledge base now follows its actual attachment alone,
+rather than also a collection name left behind on the file record" (PR #29937). The same scenarios on
+0.11.4 give 0 findings (A gets 404 on all file probes).
 
 Linking another user's file into one's own KB is blocked: `process_file` only lets non-admins
 process files they own (`routers/retrieval.py:1868-1871`), so `file/add` returns 400.
@@ -151,7 +156,6 @@ the revocation angle is R5 (deleted user, re-created email gets a new id?) and m
 
 ## Open questions
 
-- Exact 0.11.4 fix for the stale-reference advisory (diff `utils/access_control/files.py`).
 - Whether model-attached knowledge re-checks the chatting user's KB access (legacy path).
 - Whether `GET /api/v1/knowledge/{id}/files` and `/search/files` list files from KBs the user lost.
 - R5: does a re-created user with the same email inherit any grants, chats or memories?
