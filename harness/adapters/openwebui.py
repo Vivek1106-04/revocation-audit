@@ -299,6 +299,9 @@ class OpenWebUI:
         applied = self.call("GET", f"/api/v1/chats/shared/{chat_id}/access", session)
         check_grants(f"POST {path}", access_grants, applied)
 
+    def clone_shared_chat(self, session, share_id):
+        return self.call("POST", f"/api/v1/chats/{share_id}/clone/shared", session)["id"]
+
     def unshare_chat(self, session, chat_id):
         return self.call("DELETE", f"/api/v1/chats/{chat_id}/share", session)
 
@@ -331,6 +334,12 @@ class OpenWebUI:
     def list_notes(self, session):
         return self.request("GET", "/api/v1/notes/", session)
 
+    def list_chat_tags(self, session):
+        return self.request("GET", "/api/v1/chats/all/tags", session)
+
+    def get_chat(self, session, chat_id):
+        return self.request("GET", f"/api/v1/chats/{chat_id}", session)
+
     def get_shared_chat(self, session, share_id):
         return self.request("GET", f"/api/v1/chats/share/{share_id}", session)
 
@@ -356,6 +365,8 @@ class OpenWebUI:
             "user_message": user_message,
             "messages": [{"role": "user", "content": prompt}],
             "files": files or [],
+            # The web UI asks for these, so probe chats get generated titles and tags.
+            "background_tasks": {"title_generation": True, "tags_generation": True},
         }
         if function_calling:
             body["params"] = {"function_calling": function_calling}

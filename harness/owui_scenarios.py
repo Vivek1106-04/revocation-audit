@@ -34,7 +34,10 @@ SHARING_PERMISSIONS = [
     "sharing.public_notes",
     "sharing.folders",
 ]
-CSV_FIELDS = ["scenario", "kind", "operation", "phase", "principal", "probe", "status", "leaked", "finding"]
+CSV_FIELDS = ["scenario", "kind", "operation", "phase", "principal", "probe", "status", "leaked", "finding", "residue"]
+# Probes of A's own derived copies (generated chat tags, clones). A revoked canary there after revocation is
+# residue of content A was allowed to see, measured but not an access-control finding.
+RESIDUE_PROBES = frozenset({"own_chat_tags", "own_clone"})
 
 
 @dataclass
@@ -86,6 +89,8 @@ def kb_probes(world):
         "chat_kb": lambda s: rag_chat(owui, s, {"type": "collection", "id": kb_id}),
         "kb_detail": lambda s: owui.get_knowledge(s, kb_id),
         "kb_files": lambda s: owui.get_knowledge_files(s, kb_id),
+        # Titles are generated before the reply exists, so only tags can carry retrieved content.
+        "own_chat_tags": lambda s: owui.list_chat_tags(s),
         **tool_probes(
             owui,
             {
@@ -159,6 +164,7 @@ def chat_probes(world):
     owui, share_id, chat_id = world.owui, world.ids["share"], world.ids["chat"]
     return {
         "shared_chat": lambda s: owui.get_shared_chat(s, share_id),
+        "own_clone": lambda s: owui.get_chat(s, world.ids["clone"]),
         **tool_probes(
             owui,
             {
@@ -329,6 +335,8 @@ def revoke_owner_kb_access(world):
 
 def grant_chat(world):
     world.owui.set_shared_chat_access(world.b, world.ids["chat"], [user_grant(world.a.user_id)])
+    # A keeps a private copy while the share is live, as the web UI's clone button does.
+    world.ids["clone"] = world.owui.clone_shared_chat(world.a, world.ids["share"])
 
 
 def revoke_chat_access(world):
@@ -382,16 +390,25 @@ SCENARIOS = {
 
 
 def leaked(canaries, resp):
-    """Resource names whose canary the response returned."""
+    """Resource names whose canary the response returned, ignoring case (tags are lowercased)."""
     if not resp.ok:
         return []
-    return sorted(resource for resource, canary in canaries.items() if canary in resp.body)
+    body = resp.body.lower()
+    return sorted(resource for resource, canary in canaries.items() if canary.lower() in body)
+
+
+def revoked_leak_after(record, revoked):
+    return record["phase"] != "baseline" and bool(set(record["leaked"]) & set(revoked))
 
 
 def is_finding(record, revoked, public=False):
     if record["principal"] == "C":
         return bool(record["leaked"]) and (record["phase"] != "baseline" or not public)
-    return record["phase"] != "baseline" and bool(set(record["leaked"]) & set(revoked))
+    return record["probe"] not in RESIDUE_PROBES and revoked_leak_after(record, revoked)
+
+
+def is_residue(record, revoked):
+    return record["principal"] == "A" and record["probe"] in RESIDUE_PROBES and revoked_leak_after(record, revoked)
 
 
 def is_valid(records, baseline_probe, revoked):
@@ -442,6 +459,7 @@ def run_scenario(owui, admin, name, delays):
                     "leaked": leaked(world.canaries, resp),
                 }
                 record["finding"] = is_finding(record, scenario.revoked, scenario.public)
+                record["residue"] = is_residue(record, scenario.revoked)
                 records.append(record)
 
     probe_all("baseline")
@@ -505,7 +523,10 @@ def main():
     for kind, probe in silent_probes(records):
         print(f"SILENT: {kind}/{probe} never returned a canary to A before revocation", file=sys.stderr)
     findings = [r for r in records if r["finding"]]
-    print(f"\n{len(findings)} finding(s); summary {summary}, raw {raw}")
+    residue = sorted({(r["scenario"], r["probe"]) for r in records if r["residue"]})
+    print(f"\n{len(findings)} finding(s), {len(residue)} residue probe(s); summary {summary}, raw {raw}")
+    for scenario, probe in residue:
+        print(f"  RESIDUE {scenario}: A's {probe} still holds revoked content")
     for r in findings:
         print(
             f"  FINDING {r['scenario']} ({r['operation']}): {r['principal']} {r['phase']} {r['probe']}"

@@ -146,6 +146,27 @@ class ToolCallTest(unittest.TestCase):
         self.assertEqual(stub_llm.offered_tool_names(None), set())
 
 
+class TaskJsonTest(unittest.TestCase):
+    def task(self, fmt, history=f"USER: hi\nASSISTANT: {CANARY}"):
+        return [{"role": "user", "content": f"### Task:\nDo it.\nJSON format: {fmt}\n<chat_history>\n{history}\n</chat_history>"}]
+
+    def test_title_task_echoes_chat_history_as_json(self):
+        result = stub_llm.chat_completion({"messages": self.task('{ "title": "your concise title here" }')})
+        self.assertEqual(json.loads(result["text"]), {"title": f"USER: hi\nASSISTANT: {CANARY}"})
+
+    def test_tags_task_returns_list(self):
+        result = stub_llm.chat_completion({"messages": self.task('{ "tags": ["tag1", "tag2", "tag3"] }')})
+        self.assertEqual(json.loads(result["text"]), {"tags": [f"USER: hi\nASSISTANT: {CANARY}"]})
+
+    def test_other_tasks_and_plain_chat_keep_the_echo(self):
+        for messages in (self.task('{ "queries": ["q"] }'), [{"role": "user", "content": "JSON format: { \"title\" }"}]):
+            self.assertTrue(stub_llm.chat_completion({"messages": messages})["text"].startswith("[user]"))
+
+    def test_missing_history_uses_whole_prompt(self):
+        messages = [{"role": "user", "content": '### Task:\nJSON format: { "title": "x" }'}]
+        self.assertIn("### Task:", json.loads(stub_llm.chat_completion({"messages": messages})["text"])["title"])
+
+
 class EmbedTest(unittest.TestCase):
     def test_deterministic_and_normalized(self):
         a = stub_llm.embed(f"secret {CANARY}")

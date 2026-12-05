@@ -5,6 +5,9 @@ content that reaches the model context (system prompt, retrieved documents, memo
 shows up verbatim in the response. Embeddings are hashed bag-of-words vectors, so a
 query sharing tokens with a document ranks it highly without any model download.
 
+Title and tag generation tasks are answered with the JSON those tasks require, holding the
+chat history they were given, so whatever reached the conversation also reaches the title.
+
 Tool calls are scripted: when the last message is from the user and contains a line
 "TOOL_CALL <name> <json arguments>" naming an offered tool, the stub calls that tool.
 The tool result comes back as the last message, which is then echoed like any other.
@@ -24,6 +27,8 @@ CHAT_MODEL_ID = "stub-echo"
 EMBED_MODEL_ID = "stub-embed"
 EMBED_DIM = 384
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
+TASK_JSON_KEYS = ("title", "tags")
+CHAT_HISTORY_RE = re.compile(r"<chat_history>\s*(.*?)\s*</chat_history>", re.DOTALL)
 TOOL_CALL_RE = re.compile(r"^TOOL_CALL (\S+) (\{.*\})\s*$", re.MULTILINE)
 
 
@@ -54,6 +59,21 @@ def offered_tool_names(tools):
         for t in tools
         if isinstance(t, dict) and isinstance(t.get("function"), dict) and isinstance(t["function"].get("name"), str)
     }
+
+
+def task_json(messages):
+    """JSON answer for a title or tags task prompt, echoing its chat history; None otherwise."""
+    if not messages or not isinstance(messages[-1], dict):
+        return None
+    text = message_text(messages[-1].get("content"))
+    if not text.startswith("### Task:"):
+        return None
+    match = CHAT_HISTORY_RE.search(text)
+    history = match.group(1) if match else text
+    for key in TASK_JSON_KEYS:
+        if f'JSON format: {{ "{key}"' in text:
+            return json.dumps({key: history if key == "title" else [history]})
+    return None
 
 
 def scripted_tool_call(messages, tool_names):
@@ -96,7 +116,7 @@ def chat_completion(body):
         "id": f"chatcmpl-{uuid.uuid4().hex}",
         "created": int(time.time()),
         "model": body.get("model", CHAT_MODEL_ID),
-        "text": None if tool_call else echo_messages(messages, tool_names),
+        "text": None if tool_call else (task_json(messages) or echo_messages(messages, tool_names)),
         "tool_call": tool_call,
     }
 

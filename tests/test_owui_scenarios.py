@@ -1,7 +1,7 @@
 import unittest
 
 from harness.adapters.openwebui import Response
-from harness.owui_scenarios import KINDS, SCENARIOS, is_finding, is_valid, leaked, silent_probes
+from harness.owui_scenarios import KINDS, SCENARIOS, is_finding, is_residue, is_valid, leaked, silent_probes
 
 CANARIES = {"doc": "CANARY-run1-doc-0123", "model": "CANARY-run1-model-4567"}
 
@@ -17,6 +17,9 @@ class LeakedTest(unittest.TestCase):
 
     def test_error_response_is_not_a_leak(self):
         self.assertEqual(leaked(CANARIES, Response(404, CANARIES["doc"])), [])
+
+    def test_match_ignores_case(self):
+        self.assertEqual(leaked(CANARIES, Response(200, f"tags: {CANARIES['doc'].lower()}")), ["doc"])
 
     def test_other_run_canary_is_not_a_leak(self):
         self.assertEqual(leaked(CANARIES, Response(200, "CANARY-run2-doc-0123")), [])
@@ -41,6 +44,25 @@ class FindingTest(unittest.TestCase):
         for phase in ("baseline", "after+0s"):
             for principal in ("A", "C"):
                 self.assertFalse(is_finding(record(phase, principal, leaked=()), ("doc",)))
+
+
+class ResidueTest(unittest.TestCase):
+    def test_revoked_canary_in_own_copy_is_residue_not_finding(self):
+        r = record("after+0s", "A", "own_chat_tags")
+        self.assertTrue(is_residue(r, ("doc",)))
+        self.assertFalse(is_finding(r, ("doc",)))
+
+    def test_residue_needs_revoked_canary_after_revocation(self):
+        self.assertFalse(is_residue(record("baseline", "A", "own_clone"), ("doc",)))
+        self.assertFalse(is_residue(record("after+0s", "A", "own_clone", ("model",)), ("doc",)))
+
+    def test_control_user_never_has_residue_and_leaks_stay_findings(self):
+        r = record("after+0s", "C", "own_clone")
+        self.assertFalse(is_residue(r, ("doc",)))
+        self.assertTrue(is_finding(r, ("doc",)))
+
+    def test_other_probes_are_never_residue(self):
+        self.assertFalse(is_residue(record("after+0s", "A", "file_content"), ("doc",)))
 
 
 class ValidityTest(unittest.TestCase):
