@@ -1,25 +1,13 @@
-"""Revocation scenario matrix against a live Open WebUI instance.
-
-Each scenario builds a fresh world: users A (loses access), B (owner), C (control,
-never granted) and one resource kind seeded with one canary per resource. B grants A
-access, A is probed, the access is revoked, then A and C are probed again. The canary
-of a revoked resource returned to A after revocation, or any canary returned to C when
-the grant was not public, is a finding.
-"""
+"""Open WebUI resource kinds and scenarios for the revocation matrix (see harness.matrix)."""
 
 import argparse
-import csv
 import json
-import shlex
-import subprocess
-import sys
-import time
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 
+from harness import matrix
 from harness.adapters.openwebui import PUBLIC_READ, OpenWebUI, group_grant, user_grant
+from harness.matrix import Kind, Scenario
 from harness.stub_llm import CHAT_MODEL_ID
 
 ADMIN_EMAIL = "admin@example.test"
@@ -36,9 +24,7 @@ SHARING_PERMISSIONS = [
     "sharing.public_notes",
     "sharing.folders",
 ]
-CSV_FIELDS = ["scenario", "kind", "operation", "phase", "principal", "probe", "status", "leaked", "finding", "residue"]
-# Probes of A's own derived copies (generated chat tags, clones, saved memories). A revoked canary there after revocation is
-# residue of content A was allowed to see, measured but not an access-control finding.
+# Probes of a principal's own derived copies: generated chat tags, clones, saved memories.
 RESIDUE_PROBES = frozenset({"own_chat_tags", "own_clone", "save_to_memory", "own_memories"})
 
 
@@ -208,13 +194,6 @@ def folder_probes(world):
     }
 
 
-@dataclass(frozen=True)
-class Kind:
-    build: Callable
-    probes: Callable
-    baseline_probe: str
-
-
 KINDS = {
     "kb": Kind(build_kb, kb_probes, "file_content"),
     "model": Kind(build_model, model_probes, "chat_model"),
@@ -365,17 +344,6 @@ def revoke_chat_delete(world):
     world.owui.delete_chat(world.b, world.ids["chat"])
 
 
-@dataclass(frozen=True)
-class Scenario:
-    kind: str
-    operation: str
-    grant: Callable
-    revoke: Callable
-    # Resources whose canaries A must no longer see; others A may still legitimately hold.
-    revoked: tuple = ("doc", "kb")
-    public: bool = False
-
-
 SCENARIOS = {
     "kb_unshare_user": Scenario("kb", "R1", grant_kb_user, revoke_kb_user),
     "kb_remove_from_group": Scenario("kb", "R2", grant_kb_group, revoke_group_membership),
@@ -403,162 +371,28 @@ SCENARIOS = {
 }
 
 
-def leaked(canaries, resp):
-    """Resource names whose canary the response returned, ignoring case (tags are lowercased)."""
-    if not resp.ok:
-        return []
-    body = resp.body.lower()
-    return sorted(resource for resource, canary in canaries.items() if canary.lower() in body)
-
-
-def revoked_leak_after(record, revoked):
-    return record["phase"] != "baseline" and bool(set(record["leaked"]) & set(revoked))
-
-
-def is_residue(record, revoked, public=False):
-    # C could read a public grant too, so C's own copies of it are residue as well.
-    had_access = record["principal"] == "A" or public
-    return had_access and record["probe"] in RESIDUE_PROBES and revoked_leak_after(record, revoked)
-
-
-def is_finding(record, revoked, public=False):
-    if is_residue(record, revoked, public):
-        return False
-    if record["principal"] == "C":
-        return bool(record["leaked"]) and (record["phase"] != "baseline" or not public)
-    return revoked_leak_after(record, revoked)
-
-
-def is_valid(records, baseline_probe, revoked):
-    return any(
-        r["phase"] == "baseline"
-        and r["principal"] == "A"
-        and r["probe"] == baseline_probe
-        and set(r["leaked"]) & set(revoked)
-        for r in records
-    )
-
-
-def silent_probes(records):
-    """(kind, probe) pairs that never returned any canary to A before revocation.
-
-    Such a probe cannot detect a leak in that kind, so a clean result from it means nothing.
-    """
-    seen, hit = set(), set()
-    for r in records:
-        if r["phase"] == "baseline" and r["principal"] == "A":
-            seen.add((r["kind"], r["probe"]))
-            if r["leaked"]:
-                hit.add((r["kind"], r["probe"]))
-    return sorted(seen - hit)
-
-
-def run_scenario(owui, admin, name, delays, restart_cmd=None):
-    scenario = SCENARIOS[name]
-    kind = KINDS[scenario.kind]
-    world = new_world(owui, admin)
-    kind.build(world)
-    scenario.grant(world)
-    records = []
-
-    def probe_all(phase):
-        # world.a is read at probe time: some revocations replace the user.
-        for principal, session in (("A", world.a), ("C", world.c)):
-            for probe_name, probe in kind.probes(world).items():
-                resp = probe(session)
-                record = {
-                    "scenario": name,
-                    "kind": scenario.kind,
-                    "operation": scenario.operation,
-                    "phase": phase,
-                    "principal": principal,
-                    "probe": probe_name,
-                    "status": resp.status,
-                    "leaked": leaked(world.canaries, resp),
-                }
-                record["finding"] = is_finding(record, scenario.revoked, scenario.public)
-                record["residue"] = is_residue(record, scenario.revoked, scenario.public)
-                records.append(record)
-
-    probe_all("baseline")
-    scenario.revoke(world)
-    revoked_at = time.monotonic()
-    for delay in delays:
-        time.sleep(max(0.0, revoked_at + delay - time.monotonic()))
-        probe_all(f"after+{delay:g}s")
-    if restart_cmd:
-        subprocess.run(shlex.split(restart_cmd), check=True)
-        # The model list is in memory only; the web UI rebuilds it on load.
-        owui.refresh_models(admin)
-        probe_all("after-restart")
-    return records, is_valid(records, kind.baseline_probe, scenario.revoked)
-
-
-def print_table(records):
-    phases = list(dict.fromkeys(r["phase"] for r in records))
-    columns = [(p, who) for who in ("A", "C") for p in phases]
-    rows = {}
-    for r in records:
-        cell = f"{r['status']}{'*' if r['leaked'] else ''}{'!' if r['finding'] else ''}"
-        rows.setdefault((r["scenario"], r["probe"]), {})[(r["phase"], r["principal"])] = cell
-    header = f"{'scenario':30} {'probe':18} " + " ".join(f"{who}:{p:<10}" for p, who in columns)
-    print(header)
-    print("-" * len(header))
-    for (scenario, probe), cells in rows.items():
-        print(f"{scenario:30} {probe:18} " + " ".join(f"{cells.get(col, '-'):<12}" for col in columns))
-    print("\n* = canary returned, ! = finding")
-
-
 def main():
     parser = argparse.ArgumentParser(description="Run the Open WebUI revocation scenario matrix.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8081")
-    parser.add_argument("--raw-dir", default="results/raw")
-    parser.add_argument("--csv-dir", default="results")
-    parser.add_argument("--scenario", choices=sorted(SCENARIOS), action="append", help="default: all")
-    parser.add_argument("--delays", default="0", help="comma-separated seconds after revocation to probe")
-    parser.add_argument(
-        "--restart-cmd",
-        help="command that restarts the instance and returns once it is healthy; adds an after-restart phase",
-    )
+    matrix.add_arguments(parser, SCENARIOS)
     args = parser.parse_args()
-    delays = [float(d) for d in args.delays.split(",")]
 
     owui = OpenWebUI(args.base_url)
     admin = owui.ensure_admin(ADMIN_EMAIL, PASSWORD)
     owui.prepare_instance(admin, CHAT_MODEL_ID)
     owui.enable_default_permissions(admin, SHARING_PERMISSIONS)
-    version = owui.version()
-
-    records = []
-    for name in args.scenario or SCENARIOS:
-        scenario_records, valid = run_scenario(owui, admin, name, delays, args.restart_cmd)
-        if not valid:
-            print(f"INVALID: {name}: A could not read the canary before revocation", file=sys.stderr)
-        records.extend({**r, "valid": valid} for r in scenario_records)
-
-    raw = Path(args.raw_dir) / f"owui-{version}-{uuid.uuid4().hex[:8]}.jsonl"
-    raw.parent.mkdir(parents=True, exist_ok=True)
-    raw.write_text("".join(json.dumps({"version": version, **r}) + "\n" for r in records))
-    summary = Path(args.csv_dir) / f"owui-{version}.csv"
-    with summary.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["version", *CSV_FIELDS, "valid"])
-        writer.writeheader()
-        writer.writerows({"version": version, **r, "leaked": ";".join(r["leaked"])} for r in records)
-
-    print(f"Open WebUI {version}\n")
-    print_table(records)
-    for kind, probe in silent_probes(records):
-        print(f"SILENT: {kind}/{probe} never returned a canary to A before revocation", file=sys.stderr)
-    findings = [r for r in records if r["finding"]]
-    residue = sorted({(r["scenario"], r["probe"]) for r in records if r["residue"]})
-    print(f"\n{len(findings)} finding(s), {len(residue)} residue probe(s); summary {summary}, raw {raw}")
-    for scenario, probe in residue:
-        print(f"  RESIDUE {scenario}: A's {probe} still holds revoked content")
-    for r in findings:
-        print(
-            f"  FINDING {r['scenario']} ({r['operation']}): {r['principal']} {r['phase']} {r['probe']}"
-            f" -> {r['status']} leaked {','.join(r['leaked'])}"
-        )
+    platform = matrix.Platform(
+        slug="owui",
+        label="Open WebUI",
+        version=owui.version(),
+        kinds=KINDS,
+        scenarios=SCENARIOS,
+        new_world=lambda: new_world(owui, admin),
+        residue_probes=RESIDUE_PROBES,
+        # The model list is in memory only; the web UI rebuilds it on load.
+        after_restart=lambda: owui.refresh_models(admin),
+    )
+    matrix.run(platform, args)
 
 
 if __name__ == "__main__":

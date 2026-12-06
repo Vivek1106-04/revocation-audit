@@ -12,6 +12,8 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 
+from harness.adapters.http import Response, encode_multipart
+
 PROCESS_POLL_INTERVAL = 0.5
 PROCESS_TIMEOUT = 60.0
 
@@ -21,19 +23,6 @@ class OpenWebUIError(Exception):
         super().__init__(f"{method} {path} -> {status}: {body[:300]}")
         self.status = status
         self.body = body
-
-
-@dataclass(frozen=True)
-class Response:
-    status: int
-    body: str
-
-    @property
-    def ok(self):
-        return 200 <= self.status < 300
-
-    def json(self):
-        return json.loads(self.body)
 
 
 @dataclass(frozen=True)
@@ -53,20 +42,6 @@ def group_grant(group_id, permission="read"):
 
 
 PUBLIC_READ = user_grant("*", "read")
-
-
-def encode_multipart(field, filename, content):
-    boundary = uuid.uuid4().hex
-    body = b"".join(
-        [
-            f"--{boundary}\r\n".encode(),
-            f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'.encode(),
-            b"Content-Type: text/plain\r\n\r\n",
-            content,
-            f"\r\n--{boundary}--\r\n".encode(),
-        ]
-    )
-    return body, f"multipart/form-data; boundary={boundary}"
 
 
 class OpenWebUI:
