@@ -13,9 +13,10 @@ class RegistryTest(unittest.TestCase):
             self.assertRegex(scenario.operation, r"^R[1-9]$", name)
             self.assertTrue(set(scenario.revoked) <= {"doc", "model", "prompt", "chat"}, name)
 
-    def test_baseline_probes_are_not_residue(self):
-        for kind in KINDS.values():
-            self.assertNotIn(kind.baseline_probe, RESIDUE_PROBES)
+    def test_direct_kinds_have_no_residue_baseline(self):
+        for name, kind in KINDS.items():
+            if name != "memory":
+                self.assertNotIn(kind.baseline_probe, RESIDUE_PROBES, name)
 
 
 class ChatTest(unittest.TestCase):

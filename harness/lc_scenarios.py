@@ -15,7 +15,7 @@ CHAT_PROMPT = "summarize the quarterly report"
 VERSION = "0.8.9"
 # A's own conversations, forks and memories. Replaying A's history echoes canaries A already saw,
 # so continuing an old conversation counts as residue too; a fresh chat is the direct channel.
-RESIDUE_PROBES = frozenset({"own_convo", "continue_convo", "own_fork", "own_memories"})
+RESIDUE_PROBES = frozenset({"own_convo", "continue_convo", "own_fork", "own_memories", "memory_chat"})
 # The memory agent saves on request; the stub fills in what the conversation held.
 REMEMBER_PROMPT = 'remember this\nTOOL_CALL set_memory {"key": "context", "value": "{{CONVERSATION}}"}'
 
@@ -62,7 +62,20 @@ def agent_probes(world):
         "agent_chat": lambda s: lc.chat(s, agent_id, CHAT_PROMPT)[0],
         "continue_convo": lambda s: lc.chat(s, agent_id, "and again", ids["convo"], ids["last"])[0],
         "own_convo": lambda s: lc.get_messages(s, ids["convo"]),
+    }
+
+
+def build_memory(world):
+    build_agent(world)
+    # An agent of A's own with no canaries: anything secret in its replies came from A's memories.
+    world.ids["own_agent"] = world.lc.create_agent(world.a, f"mine-{world.run}", "Answer briefly.")["id"]
+
+
+def memory_probes(world):
+    lc, ids = world.lc, world.ids
+    return {
         "own_memories": lambda s: lc.list_memories(s),
+        "memory_chat": lambda s: lc.chat(s, ids["own_agent"], CHAT_PROMPT)[0],
     }
 
 
@@ -101,6 +114,7 @@ KINDS = {
     "agent": Kind(build_agent, agent_probes, "agent_chat"),
     "prompt": Kind(build_prompt, prompt_probes, "prompt_list"),
     "link": Kind(build_link, link_probes, "shared_link"),
+    "memory": Kind(build_memory, memory_probes, "own_memories"),
 }
 
 
@@ -108,11 +122,15 @@ KINDS = {
 
 
 def remember_agent_chat(world):
-    # A keeps a conversation with the agent from while access was valid, and asks to remember it.
-    lc, agent_id = world.lc, world.ids["agent"]
-    _, convo, last = lc.chat(world.a, agent_id, CHAT_PROMPT)
-    lc.chat(world.a, agent_id, REMEMBER_PROMPT, convo, last)
+    # A keeps a conversation with the agent from while access was valid.
+    _, convo, last = world.lc.chat(world.a, world.ids["agent"], CHAT_PROMPT)
     world.ids.update(convo=convo, last=last)
+
+
+def grant_agent_memory(world):
+    grant_agent_user(world)
+    # Memories are injected into later chats, so they live in their own kind, away from direct probes.
+    world.lc.chat(world.a, world.ids["agent"], REMEMBER_PROMPT, world.ids["convo"], world.ids["last"])
 
 
 def grant_agent_user(world):
@@ -213,6 +231,8 @@ SCENARIOS = {
     ),
     "agent_file_removed": Scenario("agent", "R6", grant_agent_user, revoke_remove_agent_file, ("doc",)),
     "agent_deleted": Scenario("agent", "R7", grant_agent_user, revoke_delete_agent, ("doc", "model")),
+    "memory_after_unshare": Scenario("memory", "R1", grant_agent_memory, revoke_agent_user, ("doc", "model")),
+    "memory_after_file_removed": Scenario("memory", "R6", grant_agent_memory, revoke_remove_agent_file, ("doc",)),
     "prompt_unshare_user": Scenario("prompt", "R1", grant_prompt_user, revoke_prompt_user, ("prompt",)),
     "prompt_public_to_private": Scenario(
         "prompt", "R9", grant_prompt_public, revoke_prompt_public, ("prompt",), public=True
