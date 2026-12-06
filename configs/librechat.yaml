@@ -1,0 +1,31 @@
+# LibreChat config for revocation testing: one custom endpoint backed by the local stub LLM,
+# with sharing turned on for every resource the scenarios exercise.
+version: 1.3.19
+
+interface:
+  prompts:
+    use: true
+    create: true
+    share: true
+    public: true
+  agents:
+    use: true
+    create: true
+    share: true
+    public: true
+  peoplePicker:
+    users: true
+    groups: true
+    roles: true
+  marketplace:
+    use: false
+
+endpoints:
+  custom:
+    - name: 'stub'
+      apiKey: 'stub'
+      baseURL: '${STUB_BASE_URL}'
+      models:
+        default: ['stub-echo']
+        fetch: false
+      titleConvo: false
