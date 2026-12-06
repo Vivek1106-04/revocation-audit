@@ -35,11 +35,21 @@ file ids the agent owner does not own (`pruneToolResourceFileIdsForAgent`), so t
 
 ## Matrix results
 
-`harness/lc_scenarios.py`, 10 scenarios over agents, prompt groups and shared links, probed at 0 and
-5 seconds: 0 findings, all scenarios valid. A loses the agent, its file, new chats with it and
-follow-ups in old conversations; prompt groups and shared links return 403 or 404.
+`harness/lc_scenarios.py`, 15 scenarios over agents, prompt groups, shared links and memories, probed at
+0, 5 and 60 seconds and after a restart (`scripts/restart-librechat.sh`): 0 findings, all scenarios
+valid. A loses the agent, its file, new chats with it and follow-ups in old conversations; prompt
+groups and shared links return 403 or 404. Group grants are revoked by removing A from the group or
+deleting it (R2). Deleting A's account and registering the same email again gives a fresh identity
+with no access (R5); the deletion also removes A's conversations. Admin user deletion is disabled in
+this version, so the account deletes itself (`DELETE /api/user/delete`).
 
-Residue: A's conversations with an agent keep the instructions and file text (also after the agent is
-deleted), and a fork of a shared link keeps the conversation after the link is unshared or deleted, or
-the source conversation is deleted. Continuing an old conversation replays its history, so after the
-file is removed from a still-shared agent, the follow-up still echoes the file text A saw before.
+Residue, unchanged across every phase including the restart: A's conversations with an agent keep the
+instructions and file text (also after the agent is deleted); a fork of a shared link keeps the
+conversation after the link is unshared or deleted, or the source conversation is deleted; continuing
+an old conversation replays its history.
+
+Memory: with the memory agent on (`configs/librechat.yaml`), asking it to remember a conversation with
+B's agent stores the agent's instructions and file text in A's memories. They survive unsharing the
+agent and removing the file, and LibreChat injects them into A's later chats, including chats with A's
+own agents that never had that content. Memory is its own resource kind so that this injection is not
+mistaken for a direct leak through the agent.
