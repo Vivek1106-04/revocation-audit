@@ -160,6 +160,14 @@ class ToolCallTest(unittest.TestCase):
         result = self.complete([{"role": "user", "content": 'TOOL_CALL search_knowledge_files {"q": ["{{LAST_TOOL_RESULT}}"]}'}])
         self.assertEqual(json.loads(result["tool_call"]["function"]["arguments"]), {"q": [""]})
 
+    def test_conversation_placeholder_carries_every_message(self):
+        messages = [
+            {"role": "system", "content": f"context {CANARY}"},
+            {"role": "user", "content": 'TOOL_CALL search_knowledge_files {"v": "{{CONVERSATION}}"}'},
+        ]
+        value = json.loads(self.complete(messages)["tool_call"]["function"]["arguments"])["v"]
+        self.assertTrue(value.startswith(f"context {CANARY}\nTOOL_CALL"))
+
     def test_assistant_last_does_not_call(self):
         messages = [{"role": "user", "content": self.DIRECTIVE}, {"role": "assistant", "content": "done"}]
         self.assertIsNone(self.complete(messages)["tool_call"])

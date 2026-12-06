@@ -30,6 +30,7 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
 TASK_JSON_KEYS = ("title", "tags")
 CHAT_HISTORY_RE = re.compile(r"<chat_history>\s*(.*?)\s*</chat_history>", re.DOTALL)
 RESULT_PLACEHOLDER = "{{LAST_TOOL_RESULT}}"
+CONVERSATION_PLACEHOLDER = "{{CONVERSATION}}"
 TOOL_CALL_RE = re.compile(r"^TOOL_CALL (\S+) (\{.*\})\s*$", re.MULTILINE)
 
 
@@ -77,13 +78,15 @@ def task_json(messages):
     return None
 
 
-def fill_result(value, result):
+def fill_placeholders(value, values):
     if isinstance(value, str):
-        return value.replace(RESULT_PLACEHOLDER, result)
+        for placeholder, text in values.items():
+            value = value.replace(placeholder, text)
+        return value
     if isinstance(value, list):
-        return [fill_result(v, result) for v in value]
+        return [fill_placeholders(v, values) for v in value]
     if isinstance(value, dict):
-        return {k: fill_result(v, result) for k, v in value.items()}
+        return {k: fill_placeholders(v, values) for k, v in value.items()}
     return value
 
 
@@ -92,7 +95,8 @@ def scripted_tool_call(messages, tool_names):
 
     Each TOOL_CALL line runs once, in order, one per tool result received since that message.
     RESULT_PLACEHOLDER in the arguments becomes the latest tool result, so a chain can carry what
-    one tool read into another without the prompt containing it.
+    one tool read into another without the prompt containing it. CONVERSATION_PLACEHOLDER becomes
+    the text of every message received, for callers such as memory agents that see the chat only.
     """
     users = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "user"]
     if not users or messages[-1].get("role") not in ("user", "tool"):
@@ -108,11 +112,14 @@ def scripted_tool_call(messages, tool_names):
         args = json.loads(raw_args)
     except json.JSONDecodeError as e:
         raise ValueError(f"TOOL_CALL arguments are not valid JSON: {e}") from e
-    last_result = message_text(tool_results[-1].get("content")) if tool_results else ""
+    values = {
+        RESULT_PLACEHOLDER: message_text(tool_results[-1].get("content")) if tool_results else "",
+        CONVERSATION_PLACEHOLDER: "\n".join(message_text(m.get("content")) for m in messages if isinstance(m, dict)),
+    }
     return {
         "id": f"call_{uuid.uuid4().hex[:24]}",
         "type": "function",
-        "function": {"name": name, "arguments": json.dumps(fill_result(args, last_result))},
+        "function": {"name": name, "arguments": json.dumps(fill_placeholders(args, values))},
     }
 
 

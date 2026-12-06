@@ -29,3 +29,11 @@ endpoints:
         default: ['stub-echo']
         fetch: false
       titleConvo: false
+
+# The memory agent runs on the stub too, so a scripted turn can make it save what the chat held.
+memory:
+  personalize: true
+  agent:
+    enabled: true
+    provider: 'stub'
+    model: 'stub-echo'

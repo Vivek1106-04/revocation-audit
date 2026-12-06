@@ -5,21 +5,25 @@ import uuid
 from dataclasses import dataclass, field
 
 from harness import matrix
-from harness.adapters.librechat import LibreChat, user_principal
+from harness.adapters.librechat import LibreChat, group_principal, user_principal
 from harness.matrix import Kind, Scenario
 
+ADMIN_EMAIL = "admin@example.test"
 PASSWORD = "Stub-Passw0rd!"
 # Shares words with the planted document but never contains a canary itself.
 CHAT_PROMPT = "summarize the quarterly report"
 VERSION = "0.8.9"
-# A's own conversations and forks. Replaying A's history echoes canaries A already saw, so
-# continuing an old conversation counts as residue too; a fresh chat is the direct channel.
-RESIDUE_PROBES = frozenset({"own_convo", "continue_convo", "own_fork"})
+# A's own conversations, forks and memories. Replaying A's history echoes canaries A already saw,
+# so continuing an old conversation counts as residue too; a fresh chat is the direct channel.
+RESIDUE_PROBES = frozenset({"own_convo", "continue_convo", "own_fork", "own_memories"})
+# The memory agent saves on request; the stub fills in what the conversation held.
+REMEMBER_PROMPT = 'remember this\nTOOL_CALL set_memory {"key": "context", "value": "{{CONVERSATION}}"}'
 
 
 @dataclass
 class World:
     lc: LibreChat
+    admin: object
     run: str
     a: object = None
     b: object = None
@@ -32,8 +36,8 @@ class World:
         return self.canaries[resource]
 
 
-def new_world(lc):
-    world = World(lc, uuid.uuid4().hex[:8])
+def new_world(lc, admin):
+    world = World(lc, admin, uuid.uuid4().hex[:8])
     for name in ("a", "b", "c"):
         setattr(world, name, lc.register(f"{name}-{world.run}", f"{name}-{world.run}@example.test", PASSWORD))
     return world
@@ -58,6 +62,7 @@ def agent_probes(world):
         "agent_chat": lambda s: lc.chat(s, agent_id, CHAT_PROMPT)[0],
         "continue_convo": lambda s: lc.chat(s, agent_id, "and again", ids["convo"], ids["last"])[0],
         "own_convo": lambda s: lc.get_messages(s, ids["convo"]),
+        "own_memories": lambda s: lc.list_memories(s),
     }
 
 
@@ -103,8 +108,10 @@ KINDS = {
 
 
 def remember_agent_chat(world):
-    # A keeps a conversation with the agent from while access was valid.
-    _, convo, last = world.lc.chat(world.a, world.ids["agent"], CHAT_PROMPT)
+    # A keeps a conversation with the agent from while access was valid, and asks to remember it.
+    lc, agent_id = world.lc, world.ids["agent"]
+    _, convo, last = lc.chat(world.a, agent_id, CHAT_PROMPT)
+    lc.chat(world.a, agent_id, REMEMBER_PROMPT, convo, last)
     world.ids.update(convo=convo, last=last)
 
 
@@ -116,6 +123,28 @@ def grant_agent_user(world):
 def grant_agent_public(world):
     world.lc.update_access(world.b, "agent", world.ids["agent_oid"], public_role="agent_viewer")
     remember_agent_chat(world)
+
+
+def grant_agent_group(world):
+    lc = world.lc
+    world.ids["group"] = lc.create_group(world.admin, f"team-{world.run}", [world.a.user_id])
+    lc.update_access(world.b, "agent", world.ids["agent_oid"], [group_principal(world.ids["group"], "agent_viewer")])
+    remember_agent_chat(world)
+
+
+def revoke_group_membership(world):
+    world.lc.remove_group_member(world.admin, world.ids["group"], world.a.user_id)
+
+
+def revoke_group_delete(world):
+    world.lc.delete_group(world.admin, world.ids["group"])
+
+
+def revoke_delete_and_recreate_user(world):
+    # A new account with the same email must not inherit the old account's grants.
+    email = world.a.email
+    world.lc.delete_self(world.a)
+    world.a = world.lc.register(f"a2-{world.run}", email, PASSWORD)
 
 
 def revoke_agent_user(world):
@@ -174,6 +203,11 @@ def revoke_delete_source(world):
 
 SCENARIOS = {
     "agent_unshare_user": Scenario("agent", "R1", grant_agent_user, revoke_agent_user, ("doc", "model")),
+    "agent_remove_from_group": Scenario("agent", "R2", grant_agent_group, revoke_group_membership, ("doc", "model")),
+    "agent_delete_group": Scenario("agent", "R2", grant_agent_group, revoke_group_delete, ("doc", "model")),
+    "agent_delete_and_recreate_user": Scenario(
+        "agent", "R5", grant_agent_user, revoke_delete_and_recreate_user, ("doc", "model")
+    ),
     "agent_public_to_private": Scenario(
         "agent", "R9", grant_agent_public, revoke_agent_public, ("doc", "model"), public=True
     ),
@@ -197,13 +231,14 @@ def main():
     args = parser.parse_args()
 
     lc = LibreChat(args.base_url)
+    admin = lc.ensure_admin(ADMIN_EMAIL, PASSWORD)
     platform = matrix.Platform(
         slug="librechat",
         label="LibreChat",
         version=VERSION,
         kinds=KINDS,
         scenarios=SCENARIOS,
-        new_world=lambda: new_world(lc),
+        new_world=lambda: new_world(lc, admin),
         residue_probes=RESIDUE_PROBES,
     )
     matrix.run(platform, args)

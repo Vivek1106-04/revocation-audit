@@ -37,6 +37,10 @@ def user_principal(user_id, role):
     return {"type": "user", "id": user_id, "accessRoleId": role}
 
 
+def group_principal(group_id, role):
+    return {"type": "group", "id": group_id, "accessRoleId": role}
+
+
 class LibreChat:
     def __init__(self, base_url, timeout=120.0):
         self.base_url = base_url.rstrip("/")
@@ -72,9 +76,38 @@ class LibreChat:
         self.call("POST", "/api/auth/register", json_body=body)
         return self.login(email, password)
 
+    def ensure_admin(self, email, password):
+        """The first registered user is the admin; on a used instance, sign in instead."""
+        self.request("POST", "/api/auth/register", json_body={
+            "name": "admin", "username": "admin", "email": email, "password": password, "confirm_password": password,
+        })
+        session = self.login(email, password)
+        role = self.call("GET", "/api/user", session).get("role")
+        if role != "ADMIN":
+            raise LibreChatError("GET", "/api/user", 200, f"{email} has role {role}, not ADMIN")
+        return session
+
     def login(self, email, password):
         result = self.call("POST", "/api/auth/login", json_body={"email": email, "password": password})
         return Session(result["user"]["id"], email, result["token"])
+
+    def delete_self(self, session):
+        return self.call("DELETE", "/api/user/delete", session)
+
+    # Groups (admin only)
+
+    def create_group(self, admin, name, member_ids=()):
+        body = {"name": name, "source": "local", "memberIds": list(member_ids)}
+        return self.call("POST", "/api/admin/groups", admin, json_body=body)["group"]["_id"]
+
+    def add_group_member(self, admin, group_id, user_id):
+        return self.call("POST", f"/api/admin/groups/{group_id}/members", admin, json_body={"userId": user_id})
+
+    def remove_group_member(self, admin, group_id, user_id):
+        return self.call("DELETE", f"/api/admin/groups/{group_id}/members/{user_id}", admin)
+
+    def delete_group(self, admin, group_id):
+        return self.call("DELETE", f"/api/admin/groups/{group_id}", admin)
 
     # Agents
 
@@ -170,6 +203,9 @@ class LibreChat:
 
     def get_messages(self, session, conversation_id):
         return self.request("GET", f"/api/messages/{conversation_id}", session)
+
+    def list_memories(self, session):
+        return self.request("GET", "/api/memories", session)
 
     def get_prompt_group(self, session, group_id):
         return self.request("GET", f"/api/prompts/groups/{group_id}", session)
