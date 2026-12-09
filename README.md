@@ -58,12 +58,18 @@ API notes are in `notes/`.
 No framework offers a revoke API or links memory to the source it was derived from, so cleaning
 up after revocation is left to the application. See `notes/framework-gap.md`.
 
+`middleware/` is the proposed fix: a lineage ledger that records which sources each memory item
+came from and checks the reader's access to them on every read, with adapters for mem0 and
+LangGraph. With it in front, both frameworks move to scoped, cascade, revoke and audit yes in the
+same probes (`*_guarded_probe.py`).
+
 ## Layout
 
 ```
 harness/            stub LLM, shared matrix runner, per-platform scenarios
 harness/adapters/   HTTP clients for Open WebUI, LibreChat, AnythingLLM
 frameworks/         framework memory probes and run_all.py
+middleware/         revocation-aware memory wrapper (ledger, mem0 and LangGraph adapters)
 scripts/            start and restart isolated local instances
 configs/            LibreChat config pointing at the stub
 results/            CSV summaries (raw JSONL logs are not committed)

@@ -9,15 +9,17 @@ from pathlib import Path
 from common import COLUMNS
 
 ROOT = Path(__file__).resolve().parent.parent
-PROBES = {
-    "adk": "adk_probe.py",
-    "langgraph": "langgraph_probe.py",
-    "openai-agents": "openai_agents_probe.py",
-    "mem0": "mem0_probe.py",
-    "crewai": "crewai_probe.py",
-    "strands": "strands_probe.py",
-    "semantic-kernel": "semantic_kernel_probe.py",
-}
+PROBES = (
+    ("adk", "adk_probe.py"),
+    ("langgraph", "langgraph_probe.py"),
+    ("langgraph", "langgraph_guarded_probe.py"),
+    ("openai-agents", "openai_agents_probe.py"),
+    ("mem0", "mem0_probe.py"),
+    ("mem0", "mem0_guarded_probe.py"),
+    ("crewai", "crewai_probe.py"),
+    ("strands", "strands_probe.py"),
+    ("semantic-kernel", "semantic_kernel_probe.py"),
+)
 FIELDS = ("framework", "version", "backend", *COLUMNS, "notes")
 
 
@@ -32,7 +34,7 @@ def run(venv, script):
 
 
 def main():
-    rows = [row for venv, script in PROBES.items() for row in run(venv, script)]
+    rows = [row for venv, script in PROBES for row in run(venv, script)]
     out = ROOT / "results" / "framework-gap.csv"
     with out.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS)

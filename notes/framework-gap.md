@@ -38,5 +38,29 @@ the caller is, so access control after revocation is entirely the host applicati
 
 ADK Go: `memory.Service` has only `AddSessionToMemory` and `SearchMemory`; no service in `memory/`
 can delete an entry (checked on upstream main ba8e3db). No earlier issue covered it; proposed an
-optional `Deleter` interface in google/adk-go#2804, waiting for a maintainer before any code. Derived memories produced by an LLM (mem0
+optional `Deleter` interface in google/adk-go#2804; a maintainer asked for a PR, opened as
+google/adk-go#2822. Derived memories produced by an LLM (mem0
 infer, Strands extraction, ADK memory bank) need a model that emits the extraction format.
+
+## Middleware (Phase 5)
+
+`middleware/revocation.py` is a lineage ledger: each memory item records its owner and the sources
+it was derived from (document, thread, run), and each source keeps the set of principals granted
+on it. A read is allowed only while the reader owns the item and is still granted on every source;
+an item the ledger does not know is denied. `revoke` hides derived items at once (checked at read
+time, so a regrant restores them), `delete_source` returns the derived items for the store to
+delete, and every change goes to an audit log. A write from a source the writer cannot read is
+refused.
+
+Adapters: `middleware/mem0_guard.py` wraps `mem0.Memory` (the principal replaces any caller
+`user_id` filter, and `get(id)` checks the ledger); `middleware/langgraph_guard.py` is a
+`BaseStore` bound to one principal and its sources, built per run inside the node. The guarded
+probes rerun the same checks through them; both rows in the CSV move to scoped, cascade, revoke
+and audit all yes. Read overhead with the stub: mem0 `get_all` of 100 items is unchanged within
+noise (the vector store dominates); LangGraph `search` of 200 items in `InMemoryStore` goes from
+about 0.07 to 0.15 ms.
+
+Limits: mem0 `history(id)` still keeps the text of a deleted memory, since the wrapper does not
+own that table. LangGraph namespace names pass through `list_namespaces` unguarded. The
+application must still call `revoke` and `delete_source` when its own access changes; the ledger
+is in memory, so a real deployment would persist it next to the store.
