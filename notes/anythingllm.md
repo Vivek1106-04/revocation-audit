@@ -29,4 +29,10 @@ Document removal (R6) is therefore not covered.
 
 `jobs/extract-memories.js` derives memories from each (user, workspace) group of unprocessed chats
 without checking that the user is still a member or not suspended, and can write global memories
-that are injected into the user's other workspaces. Not yet tested.
+that are injected into the user's other workspaces. Source review (1.20.0): the Observer only sees
+the user's own prompts and the replies they already received (`buildObserverUserMessage`), never the
+system prompt or documents, so nothing reaches the user that they had not seen before removal. The
+`/memories/:memoryId` routes check ownership only, not membership, so a removed user can still edit,
+delete or promote a memory derived from the old workspace, and promotion makes it global. Classed as
+residue, like LibreChat memory; not run, because the stub LLM does not make the tool calls the
+Observer and Reflector need.
